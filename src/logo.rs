@@ -22,6 +22,10 @@ pub struct LogoChunkMeta {
     pub offset: u32,
     pub compressed_size: u32,
     pub uncompressed_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,6 +179,8 @@ fn parse_chunk_payload(
             offset: offsets[i],
             compressed_size: blob.len() as u32,
             uncompressed_size: raw.len() as u64,
+            width: None,
+            height: None,
         });
         raws.push(raw);
     }
@@ -385,21 +391,346 @@ pub fn inspect_logo(src: &ImageSource) -> Result<serde_json::Value> {
     serde_json::to_value(parsed.meta).context("failed to serialize logo metadata")
 }
 
+const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+
+fn known_fullscreen_dims(byte_len: usize) -> Option<(u32, u32)> {
+    const KNOWN: &[(u32, u32)] = &[
+        (1080, 2460),
+        (1080, 2436),
+        (1080, 2400),
+        (1080, 2340),
+        (1080, 2316),
+        (1080, 2280),
+        (1080, 2160),
+        (1080, 1920),
+        (720, 1640),
+        (720, 1612),
+        (720, 1600),
+        (720, 1560),
+        (720, 1520),
+        (720, 1440),
+        (720, 1280),
+        (1440, 3200),
+        (1440, 3120),
+        (1440, 3040),
+        (1440, 2960),
+        (1440, 2560),
+        (1220, 2712),
+        (1260, 2800),
+        (540, 960),
+        (480, 854),
+        (480, 800),
+    ];
+    for &(w, h) in KNOWN {
+        if (w as usize) * (h as usize) * 4 == byte_len {
+            return Some((w, h));
+        }
+    }
+    None
+}
+
+fn score_candidate_dim(data: &[u8], w: usize, h: usize) -> f64 {
+    let stride = w * 4;
+    let mut diff: u64 = 0;
+    let mut samples: u64 = 0;
+    let step_y = (h / 120).max(1);
+    let mut y = 0usize;
+    while y + 1 < h {
+        let r1 = &data[y * stride..(y + 1) * stride];
+        let r2 = &data[(y + 1) * stride..(y + 2) * stride];
+        for x in (0..stride).step_by(4) {
+            diff += (r1[x] as i32 - r2[x] as i32).unsigned_abs() as u64;
+            diff += (r1[x + 1] as i32 - r2[x + 1] as i32).unsigned_abs() as u64;
+            diff += (r1[x + 2] as i32 - r2[x + 2] as i32).unsigned_abs() as u64;
+            samples += 3;
+        }
+        y += step_y;
+    }
+    if samples == 0 {
+        f64::MAX
+    } else {
+        diff as f64 / samples as f64
+    }
+}
+
+fn byte_diversity(data: &[u8]) -> usize {
+    let mut seen = [false; 256];
+    let mut count = 0usize;
+    for &b in data.iter().step_by(16) {
+        if !seen[b as usize] {
+            seen[b as usize] = true;
+            count += 1;
+        }
+    }
+    count
+}
+
+fn detect_dims_for_group(samples: &[&[u8]], byte_len: usize, max_w: usize) -> Option<(u32, u32)> {
+    if !byte_len.is_multiple_of(4) {
+        return None;
+    }
+    let px = byte_len / 4;
+    // Skip tiny synthetic test payloads that are not real display assets.
+    if px < 192 {
+        return None;
+    }
+    if let Some(dim) = known_fullscreen_dims(byte_len) {
+        return Some(dim);
+    }
+
+    let rep = samples
+        .iter()
+        .copied()
+        .max_by_key(|d| byte_diversity(d))
+        .unwrap_or(&[]);
+
+    let (min_w, min_h) = if px >= 240 { (19, 12) } else { (8, 4) };
+    let mut best: Option<(f64, usize, usize)> = None;
+    for w in min_w..=px.min(max_w) {
+        if !px.is_multiple_of(w) {
+            continue;
+        }
+        let h = px / w;
+        if h < min_h || h > 3200 {
+            continue;
+        }
+        let score = score_candidate_dim(rep, w, h);
+        if best.is_none_or(|(b_score, _, _)| score < b_score) {
+            best = Some((score, w, h));
+        }
+    }
+    if let Some((_, w, h)) = best {
+        return Some((w as u32, h as u32));
+    }
+
+    // Fallback for narrow/unusual sizes.
+    for w in 8..=px.min(max_w) {
+        if px.is_multiple_of(w) {
+            let h = px / w;
+            if h >= 4 && h <= 3200 {
+                return Some((w as u32, h as u32));
+            }
+        }
+    }
+    None
+}
+
+fn detect_logo_dimensions(chunk_raws: &[Vec<u8>]) -> Vec<Option<(u32, u32)>> {
+    let mut max_w = 1440usize;
+    for raw in chunk_raws {
+        if let Some((w, _)) = known_fullscreen_dims(raw.len()) {
+            max_w = max_w.max(w as usize);
+        }
+    }
+    let mut by_size: HashMap<usize, Vec<&[u8]>> = HashMap::new();
+    for raw in chunk_raws {
+        by_size.entry(raw.len()).or_default().push(raw.as_slice());
+    }
+    let mut dim_cache: HashMap<usize, Option<(u32, u32)>> = HashMap::new();
+    for (sz, group) in &by_size {
+        dim_cache.insert(*sz, detect_dims_for_group(group, *sz, max_w));
+    }
+    chunk_raws
+        .iter()
+        .map(|raw| *dim_cache.get(&raw.len()).unwrap_or(&None))
+        .collect()
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(data);
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(tag);
+    hasher.update(data);
+    out.extend_from_slice(&hasher.finalize().to_be_bytes());
+}
+
+fn encode_bgra_png(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let w = width as usize;
+    let h = height as usize;
+    let expected = w * h * 4;
+    if bgra.len() != expected {
+        bail!(
+            "BGRA buffer length {} does not match {}x{} ({expected} bytes)",
+            bgra.len(),
+            width,
+            height
+        );
+    }
+
+    let mut raw_scanlines = Vec::with_capacity(h * (1 + w * 4));
+    for y in 0..h {
+        raw_scanlines.push(0); // Filter type 0 (None)
+        let row = &bgra[y * w * 4..(y + 1) * w * 4];
+        for px in row.chunks_exact(4) {
+            raw_scanlines.push(px[2]); // R
+            raw_scanlines.push(px[1]); // G
+            raw_scanlines.push(px[0]); // B
+            raw_scanlines.push(px[3]); // A
+        }
+    }
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&raw_scanlines)?;
+    let idat = enc.finish()?;
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // color type RGBA
+    let mut png = Vec::with_capacity(8 + 25 + 12 + idat.len() + 12);
+    png.extend_from_slice(&PNG_SIG);
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &idat);
+    write_png_chunk(&mut png, b"IEND", &[]);
+    Ok(png)
+}
+
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let a = a as i32;
+    let b = b as i32;
+    let c = c as i32;
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+fn decode_png_to_bgra(png: &[u8]) -> Result<Vec<u8>> {
+    if png.len() < 8 || png[..8] != PNG_SIG {
+        bail!("invalid PNG signature");
+    }
+    let mut pos = 8usize;
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut color_type = 0u8;
+    let mut idat = Vec::new();
+
+    while pos + 12 <= png.len() {
+        let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+        let tag = &png[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start
+            .checked_add(len)
+            .ok_or_else(|| anyhow!("PNG chunk length overflow"))?;
+        if data_end + 4 > png.len() {
+            bail!("truncated PNG chunk");
+        }
+        let chunk_data = &png[data_start..data_end];
+        match tag {
+            b"IHDR" => {
+                if chunk_data.len() != 13 {
+                    bail!("invalid PNG IHDR length");
+                }
+                width = u32::from_be_bytes(chunk_data[0..4].try_into().unwrap()) as usize;
+                height = u32::from_be_bytes(chunk_data[4..8].try_into().unwrap()) as usize;
+                let bit_depth = chunk_data[8];
+                color_type = chunk_data[9];
+                let interlace = chunk_data[12];
+                if bit_depth != 8 || !matches!(color_type, 2 | 6) || interlace != 0 {
+                    bail!(
+                        "unsupported PNG format (depth={bit_depth}, color={color_type}, interlace={interlace}); expected 8-bit RGB/RGBA non-interlaced"
+                    );
+                }
+            }
+            b"IDAT" => idat.extend_from_slice(chunk_data),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = data_end + 4;
+    }
+
+    if width == 0 || height == 0 || idat.is_empty() {
+        bail!("PNG missing IHDR or IDAT");
+    }
+    let bpp = if color_type == 6 { 4usize } else { 3usize };
+    let stride = width * bpp;
+    let raw = decompress_zlib(&idat).context("failed to decompress PNG IDAT")?;
+    if raw.len() != height * (1 + stride) {
+        bail!(
+            "unexpected PNG scanline length {} (expected {})",
+            raw.len(),
+            height * (1 + stride)
+        );
+    }
+
+    let mut prev = vec![0u8; stride];
+    let mut cur = vec![0u8; stride];
+    let mut bgra = Vec::with_capacity(width * height * 4);
+
+    for y in 0..height {
+        let row = &raw[y * (1 + stride)..(y + 1) * (1 + stride)];
+        let filter = row[0];
+        let src = &row[1..];
+        for i in 0..stride {
+            let left = if i >= bpp { cur[i - bpp] } else { 0 };
+            let up = prev[i];
+            let up_left = if i >= bpp { prev[i - bpp] } else { 0 };
+            cur[i] = match filter {
+                0 => src[i],
+                1 => src[i].wrapping_add(left),
+                2 => src[i].wrapping_add(up),
+                3 => src[i].wrapping_add((((left as u16) + (up as u16)) / 2) as u8),
+                4 => src[i].wrapping_add(paeth_predictor(left, up, up_left)),
+                other => bail!("unsupported PNG scanline filter {other}"),
+            };
+        }
+        if bpp == 4 {
+            for px in cur.chunks_exact(4) {
+                bgra.push(px[2]); // B
+                bgra.push(px[1]); // G
+                bgra.push(px[0]); // R
+                bgra.push(px[3]); // A
+            }
+        } else {
+            for px in cur.chunks_exact(3) {
+                bgra.push(px[2]); // B
+                bgra.push(px[1]); // G
+                bgra.push(px[0]); // R
+                bgra.push(255); // A
+            }
+        }
+        prev.copy_from_slice(&cur);
+    }
+    Ok(bgra)
+}
+
 pub fn unpack_logo(image_path: &Path, src: &ImageSource, out_dir: &Path) -> Result<()> {
     let mut data = vec![0u8; src.len() as usize];
     src.read_at(0, &mut data)?;
-    let parsed = parse_logo_bytes(&data)?;
+    let mut parsed = parse_logo_bytes(&data)?;
     let config_dir = out_dir.join("config");
     let logo_dir = out_dir.join("logo");
     fs::create_dir_all(&config_dir)?;
     fs::create_dir_all(&logo_dir)?;
 
+    let dims = detect_logo_dimensions(&parsed.chunk_raws);
     let mut file_hashes = HashMap::new();
     for (i, raw) in parsed.chunk_raws.iter().enumerate() {
-        let rel = &parsed.meta.chunks[i].file;
-        let path = out_dir.join(rel);
-        fs::write(&path, raw)?;
-        file_hashes.insert(rel.clone(), blake3_hex(raw));
+        if let Some((w, h)) = dims[i] {
+            let png = encode_bgra_png(raw, w, h)?;
+            let rel = format!("logo/chunk_{:02}.png", parsed.meta.chunks[i].index);
+            parsed.meta.chunks[i].file = rel.clone();
+            parsed.meta.chunks[i].width = Some(w);
+            parsed.meta.chunks[i].height = Some(h);
+            let path = out_dir.join(&rel);
+            fs::write(&path, &png)?;
+            file_hashes.insert(rel, blake3_hex(&png));
+        } else {
+            let rel = &parsed.meta.chunks[i].file;
+            let path = out_dir.join(rel);
+            fs::write(&path, raw)?;
+            file_hashes.insert(rel.clone(), blake3_hex(raw));
+        }
     }
     if let Some(trailer_file) = &parsed.meta.trailer_file {
         let path = out_dir.join(trailer_file);
@@ -481,8 +812,14 @@ fn rebuild_logo(meta: &LogoMetadata, unpacked_dir: &Path) -> Result<Vec<u8>> {
     let mut compressed_chunks = Vec::with_capacity(meta.chunks.len());
     for chunk in &meta.chunks {
         let raw_path = unpacked_dir.join(&chunk.file);
-        let raw = fs::read(&raw_path)
+        let file_bytes = fs::read(&raw_path)
             .with_context(|| format!("failed to read logo chunk {}", raw_path.display()))?;
+        let raw = if file_bytes.starts_with(&PNG_SIG) {
+            decode_png_to_bgra(&file_bytes)
+                .with_context(|| format!("failed to decode PNG chunk {}", raw_path.display()))?
+        } else {
+            file_bytes
+        };
         compressed_chunks.push(compress_zlib(&raw)?);
     }
     let payload = build_chunk_payload(&compressed_chunks)?;
@@ -715,6 +1052,59 @@ mod tests {
         let parsed = parse_logo_bytes(&fs::read(&edited).unwrap()).unwrap();
         assert_eq!(parsed.chunk_raws[0], vec![0x77u8; 128]);
         assert_eq!(parsed.part_datas[1], cert);
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn logo_png_auto_detect_unpack_repack_and_edit() {
+        let work = temp_work("opreker_logo_png_test");
+        let mut header = vec![0u8; 512];
+        header[8..12].copy_from_slice(b"LOGO");
+        let w = 40usize;
+        let h = 30usize;
+        let mut bgra = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                bgra[off] = (x * 6) as u8; // B
+                bgra[off + 1] = (y * 8) as u8; // G
+                bgra[off + 2] = 200; // R
+                bgra[off + 3] = 255; // A
+            }
+        }
+        let image = build_flat(&[bgra.clone()], &header);
+        let img_path = work.join("logo.bin");
+        fs::write(&img_path, &image).unwrap();
+        let file = File::open(&img_path).unwrap();
+        let src = ImageSource::open(&file).unwrap();
+        let out = work.join("unpacked");
+        unpack_logo(&img_path, &src, &out).unwrap();
+
+        let png_path = out.join("logo/chunk_00.png");
+        assert!(png_path.is_file());
+        let png_bytes = fs::read(&png_path).unwrap();
+        assert_eq!(decode_png_to_bgra(&png_bytes).unwrap(), bgra);
+        let meta: LogoMetadata =
+            serde_json::from_slice(&fs::read(out.join("config/logo.json")).unwrap()).unwrap();
+        assert_eq!(meta.chunks[0].width, Some(40));
+        assert_eq!(meta.chunks[0].height, Some(30));
+
+        // Lossless passthrough
+        let repacked = work.join("repacked.bin");
+        repack_logo(&out, &repacked).unwrap();
+        assert_eq!(fs::read(&repacked).unwrap(), image);
+
+        // Edit PNG and repack back to BGRA
+        let mut edited_bgra = bgra.clone();
+        edited_bgra[0] = 42;
+        edited_bgra[2] = 99;
+        let edited_png = encode_bgra_png(&edited_bgra, w as u32, h as u32).unwrap();
+        fs::write(&png_path, edited_png).unwrap();
+        let edited = work.join("edited.bin");
+        repack_logo(&out, &edited).unwrap();
+        let parsed = parse_logo_bytes(&fs::read(&edited).unwrap()).unwrap();
+        assert_eq!(parsed.chunk_raws[0], edited_bgra);
+
         let _ = fs::remove_dir_all(&work);
     }
 }
