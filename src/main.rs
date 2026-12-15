@@ -14,6 +14,7 @@ mod fstab;
 mod inspect;
 mod kdz;
 mod kernelsu;
+mod lk;
 mod logo;
 mod lp;
 mod magisk;
@@ -422,6 +423,41 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         sparse: bool,
     },
+    /// Patch MediaTek LK bootloader images (port of R0rt1z2/lkpatcher in pure Rust)
+    LkPatch {
+        /// Path to lk.img / bootloader image
+        image: PathBuf,
+        /// Output patched image path (defaults to <stem>_patched.img)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// List partitions in the LK image
+        #[arg(short, long, default_value_t = false)]
+        list: bool,
+        /// Dump a specific partition by name
+        #[arg(short, long)]
+        dump: Option<String>,
+        /// Analyze security policies in the LK partition
+        #[arg(long, default_value_t = false)]
+        analyze_policies: bool,
+        /// Patch security policies to disable verification
+        #[arg(long, default_value_t = false)]
+        patch_policies: bool,
+        /// Re-sign modified partitions with cert2 bypass (override or wrap)
+        #[arg(long)]
+        cert_bypass: Option<String>,
+        /// Patch category to apply (repeatable)
+        #[arg(long)]
+        category: Vec<String>,
+        /// Patch category to exclude (repeatable)
+        #[arg(long)]
+        exclude: Vec<String>,
+        /// Custom patches.json file
+        #[arg(short = 'j', long)]
+        patches: Option<PathBuf>,
+        /// Perform a dry run without writing output
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -663,6 +699,37 @@ fn main() -> Result<()> {
             sparse,
         } => repack::run_convert_image(&image, &to, out.as_deref(), &compress, size_mb, sparse)
             .map(|_| ()),
+        Commands::LkPatch {
+            image,
+            out,
+            list,
+            dump,
+            analyze_policies,
+            patch_policies,
+            cert_bypass,
+            category,
+            exclude,
+            patches,
+            dry_run,
+        } => {
+            let bypass = cert_bypass
+                .as_deref()
+                .map(lk::CertBypassMode::parse)
+                .transpose()?;
+            let opts = lk::LkPatchOptions {
+                out,
+                list,
+                dump,
+                analyze_policies,
+                patch_policies,
+                cert_bypass: bypass,
+                categories: category,
+                exclude,
+                patches_json: patches,
+                dry_run,
+            };
+            lk::run_lk_patch(&image, &opts)
+        }
     }
 }
 
