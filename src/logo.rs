@@ -267,11 +267,21 @@ fn parse_part_header(header: &[u8], index: usize) -> Result<(String, u64, u32, u
         let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
         String::from_utf8_lossy(&bytes[..end]).into_owned()
     };
-    let image_type = read_u32_le(header, 60);
-    let is_list_end = read_u32_le(header, 64);
-    let align_size = read_u32_le(header, 68);
-    let data_size_ext = read_u32_le(header, 72) as u64;
-    let full_size = data_size | (data_size_ext << 32);
+    let is_legacy_ff = read_u32_le(header, 48) == u32::MAX && read_u32_le(header, 68) == u32::MAX;
+    let (full_size, align_size, image_type, is_list_end) = if is_legacy_ff {
+        (data_size, 1u32, 0u32, 1u32)
+    } else {
+        let image_type = read_u32_le(header, 60);
+        let is_list_end = read_u32_le(header, 64);
+        let align_size = read_u32_le(header, 68);
+        let data_size_ext = read_u32_le(header, 72) as u64;
+        (
+            data_size | (data_size_ext << 32),
+            align_size,
+            image_type,
+            is_list_end,
+        )
+    };
     Ok((name, full_size, align_size, image_type, is_list_end))
 }
 
@@ -322,7 +332,7 @@ fn parse_part_logo(data: &[u8]) -> Result<ParsedLogo> {
         let part_data = data[data_offset..data_end].to_vec();
         let mut part_file = None;
 
-        if name == "logo" && logo_part_index.is_none() {
+        if name.eq_ignore_ascii_case("logo") && logo_part_index.is_none() {
             let (count, total_size, raws, chunks) = parse_chunk_payload(&part_data, 0)?;
             logo_part_index = Some(index);
             logo_chunks_meta = chunks;
@@ -810,7 +820,9 @@ fn set_part_data_size(header_hex: &str, new_size: u32) -> Result<Vec<u8>> {
         bail!("invalid stored logo part header size {}", header.len());
     }
     header[4..8].copy_from_slice(&new_size.to_le_bytes());
-    header[72..76].copy_from_slice(&0u32.to_le_bytes());
+    if read_u32_le(&header, 48) != u32::MAX {
+        header[72..76].copy_from_slice(&0u32.to_le_bytes());
+    }
     Ok(header)
 }
 
