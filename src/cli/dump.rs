@@ -182,3 +182,48 @@ pub fn run_dump(
     );
     Ok(out_dir)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::erofs::FileManifestEntry;
+    use crate::erofs_build::{ErofsBuildEntry, ErofsPayload};
+    use crate::util::posix::S_IFREG;
+
+    #[test]
+    fn dump_extracts_ext4_partition_and_emits_device_info() {
+        let work = crate::util::temp::TempDir::new("opreker_dump_test").unwrap();
+        let img = work.path().join("system.img");
+        let entries = vec![ErofsBuildEntry {
+            manifest: FileManifestEntry {
+                path: "build.prop".to_string(),
+                nid: 0,
+                mode: S_IFREG | 0o644,
+                uid: 0,
+                gid: 0,
+                size: 40,
+                mtime: 1,
+                mtime_nsec: 0,
+                rdev: None,
+                symlink_target: None,
+                hardlink_target: None,
+                selinux_context: None,
+                capabilities_hex: None,
+                xattrs: vec![],
+            },
+            payload: ErofsPayload::Bytes(
+                b"ro.product.brand=Opreker\nro.product.model=TestPhone\n".to_vec(),
+            ),
+        }];
+        crate::ext4_build::build_ext4_image(&entries, "system", &img, None).unwrap();
+
+        let out = work.path().join("dump_out");
+        run_dump(&img, Some(&out), false, None).unwrap();
+        let dev_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join("device_info.json")).unwrap()).unwrap();
+        assert_eq!(dev_json["ro.product.brand"], "Opreker");
+        assert_eq!(dev_json["ro.product.model"], "TestPhone");
+        let all_files = fs::read_to_string(out.join("all_files.txt")).unwrap();
+        assert!(all_files.contains("build.prop"));
+    }
+}

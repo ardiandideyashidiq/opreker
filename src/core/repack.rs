@@ -1722,6 +1722,14 @@ mod tests {
         let f = File::open(&ext4_back).unwrap();
         let src = ImageSource::open(&f).unwrap();
         assert_eq!(crate::format::detect_kind(&src).unwrap(), ImageKind::Ext4);
+        let reader = PartitionReader::from_whole_image(&src);
+        let vol = crate::ext4::Ext4Volume::open(&reader).unwrap();
+        let verify_dir = work.join("verify");
+        vol.extract_all("part", &verify_dir, false).unwrap();
+        assert_eq!(
+            fs::read(verify_dir.join("hello.txt")).unwrap(),
+            b"convert_works"
+        );
 
         let _ = fs::remove_dir_all(&work);
     }

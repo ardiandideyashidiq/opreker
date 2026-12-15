@@ -267,4 +267,26 @@ mod tests {
 
         let _ = fs::remove_dir_all(&work);
     }
+
+    #[test]
+    fn tar_md5_rejects_corrupted_digest() {
+        let work = crate::util::temp::TempDir::new("opreker_bad_md5").unwrap();
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(4);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            builder
+                .append_data(&mut hdr, "boot.img", &b"BOOT"[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        tar_bytes.extend_from_slice(b"00000000000000000000000000000000  bad.tar\n");
+        let path = work.path().join("bad.tar.md5");
+        fs::write(&path, tar_bytes).unwrap();
+        let err = unpack_tar(&path, &work.path().join("out"), false).unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("md5"));
+    }
 }

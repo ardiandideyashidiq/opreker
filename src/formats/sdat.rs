@@ -325,4 +325,31 @@ mod tests {
 
         let _ = fs::remove_dir_all(&work);
     }
+
+    #[test]
+    fn sdat2img_decompresses_xz_and_raw_dat() {
+        let work = crate::util::temp::TempDir::new("opreker_sdat_xz").unwrap();
+        let src_img = work.path().join("vendor.img");
+        let mut data = vec![0u8; (BLOCK_SIZE * 2) as usize];
+        data[0..4096].fill(0xAB);
+        fs::write(&src_img, &data).unwrap();
+
+        let (tl, dat_raw) =
+            run_img2sdat(&src_img, Some(work.path()), Some("vendor"), false, 0).unwrap();
+        let raw_bytes = fs::read(&dat_raw).unwrap();
+        let dat_xz = work.path().join("vendor.new.dat.xz");
+        let mut xz_out = Vec::new();
+        {
+            let mut enc =
+                lzma_rust2::XzWriter::new(&mut xz_out, lzma_rust2::XzOptions::with_preset(1))
+                    .unwrap();
+            enc.write_all(&raw_bytes).unwrap();
+            enc.finish().unwrap();
+        }
+        fs::write(&dat_xz, xz_out).unwrap();
+
+        let out_xz = work.path().join("from_xz.img");
+        run_sdat2img(&tl, &dat_xz, Some(&out_xz)).unwrap();
+        assert_eq!(fs::read(&out_xz).unwrap(), data);
+    }
 }

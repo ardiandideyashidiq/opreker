@@ -420,7 +420,14 @@ mod tests {
 
         let repacked_dz = work.join("repacked.dz");
         repack_dz(&out_dz, &repacked_dz).unwrap();
-        assert!(repacked_dz.is_file());
+        let f_rdz = File::open(&repacked_dz).unwrap();
+        let s_rdz = ImageSource::open(&f_rdz).unwrap();
+        let verify_dz = work.join("verify_dz");
+        unpack_dz(&repacked_dz, &s_rdz, &verify_dz).unwrap();
+        assert_eq!(
+            fs::read(verify_dz.join("boot.img")).unwrap(),
+            b"ANDROID!-dz-boot"
+        );
 
         let repacked_kdz = work.join("repacked.kdz");
         repack_kdz(&out_kdz, &repacked_kdz).unwrap();

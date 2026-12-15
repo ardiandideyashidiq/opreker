@@ -1835,18 +1835,25 @@ pub fn run_mount(
         cfg.mount_options.push(MountOption::RO);
     }
 
+    let write_ready_atomic = |rf: &Path, msg: &str| {
+        let tmp = rf.with_extension("part");
+        if fs::write(&tmp, msg).is_ok() {
+            let _ = fs::rename(&tmp, rf);
+        }
+    };
+
     let session = match Session::new(fs_impl, &abs_mount, &cfg) {
         Ok(s) => s,
         Err(e) => {
             if let Some(rf) = ready_file {
-                let _ = fs::write(rf, format!("ERR: {e}\n"));
+                write_ready_atomic(rf, &format!("ERR: {e}\n"));
             }
             return Err(e.into());
         }
     };
 
     if let Some(rf) = ready_file {
-        let _ = fs::write(rf, "OK\n");
+        write_ready_atomic(rf, "OK\n");
     }
 
     info!(

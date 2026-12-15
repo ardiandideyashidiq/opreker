@@ -308,4 +308,39 @@ mod tests {
         assert_eq!(info.libavb_version, "1.2");
         assert!(format_avb_txt(&info).contains("SHA256_RSA4096"));
     }
+
+    #[test]
+    fn parses_hash_and_chain_descriptors() {
+        let mut desc = Vec::new();
+        // HashDescriptor (tag = 2)
+        let mut hbody = vec![0u8; 112];
+        hbody[0..8].copy_from_slice(&4096u64.to_be_bytes());
+        hbody[8..14].copy_from_slice(b"sha256");
+        hbody[40..44].copy_from_slice(&4u32.to_be_bytes()); // name_len = 4 ("boot")
+        hbody[44..48].copy_from_slice(&0u32.to_be_bytes()); // salt_len = 0
+        hbody[48..52].copy_from_slice(&2u32.to_be_bytes()); // digest_len = 2
+        hbody.extend_from_slice(b"boot");
+        hbody.extend_from_slice(&[0xDE, 0xAD]);
+        desc.extend_from_slice(&2u64.to_be_bytes());
+        desc.extend_from_slice(&(hbody.len() as u64).to_be_bytes());
+        desc.extend_from_slice(&hbody);
+
+        // ChainPartitionDescriptor (tag = 4)
+        let mut cbody = vec![0u8; 76];
+        cbody[0..4].copy_from_slice(&3u32.to_be_bytes()); // rollback_index_location
+        cbody[4..8].copy_from_slice(&6u32.to_be_bytes()); // "vendor"
+        cbody.extend_from_slice(b"vendor");
+        desc.extend_from_slice(&4u64.to_be_bytes());
+        desc.extend_from_slice(&(cbody.len() as u64).to_be_bytes());
+        desc.extend_from_slice(&cbody);
+
+        let parsed = parse_descriptors(&desc);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].kind, "hash");
+        assert_eq!(parsed[0].partition_name, "boot");
+        assert_eq!(parsed[0].digest.as_deref(), Some("dead"));
+        assert_eq!(parsed[1].kind, "chain_partition");
+        assert_eq!(parsed[1].partition_name, "vendor");
+        assert_eq!(parsed[1].rollback_index_location, Some(3));
+    }
 }

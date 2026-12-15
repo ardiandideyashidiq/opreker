@@ -509,34 +509,28 @@ pub fn run_resize_ext4(
     out_opt: Option<&Path>,
     target_mb: Option<u64>,
 ) -> Result<u64> {
-    let work = std::env::temp_dir().join(format!("opreker_resize_ext4_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&work);
-    let extract_dir = work.join("root");
+    let work = crate::util::temp::TempDir::new("opreker_resize_ext4")?;
+    let extract_dir = work.path().join("root");
     fs::create_dir_all(&extract_dir)?;
 
-    let res = (|| -> Result<u64> {
-        let f = File::open(image).with_context(|| format!("failed to open {}", image.display()))?;
-        let src = crate::sparse::ImageSource::open(&f)?;
-        let reader = crate::lp::PartitionReader::from_whole_image(&src);
-        let vol = crate::ext4::Ext4Volume::open(&reader)?;
-        let part_name = image
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("system");
-        vol.extract_all(part_name, &extract_dir, false)?;
+    let f = File::open(image).with_context(|| format!("failed to open {}", image.display()))?;
+    let src = crate::sparse::ImageSource::open(&f)?;
+    let reader = crate::lp::PartitionReader::from_whole_image(&src);
+    let vol = crate::ext4::Ext4Volume::open(&reader)?;
+    let part_name = image
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("system");
+    vol.extract_all(part_name, &extract_dir, false)?;
 
-        let entries = crate::repack::collect_entries_from_dir(
-            &extract_dir,
-            Some(&extract_dir.join("config")),
-            part_name,
-        )?;
-        let out_path = out_opt.unwrap_or(image);
-        let min_bytes = target_mb.map(|mb| mb * 1024 * 1024);
-        build_ext4_image(&entries, part_name, out_path, min_bytes)
-    })();
-
-    let _ = fs::remove_dir_all(&work);
-    res
+    let entries = crate::repack::collect_entries_from_dir(
+        &extract_dir,
+        Some(&extract_dir.join("config")),
+        part_name,
+    )?;
+    let out_path = out_opt.unwrap_or(image);
+    let min_bytes = target_mb.map(|mb| mb * 1024 * 1024);
+    build_ext4_image(&entries, part_name, out_path, min_bytes)
 }
 
 #[cfg(test)]

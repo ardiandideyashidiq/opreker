@@ -97,71 +97,64 @@ pub fn port_boot_image(
     replace_fstab: bool,
     enable_adb: bool,
 ) -> Result<()> {
-    let work = std::env::temp_dir().join(format!("opreker_port_boot_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&work);
-    let base_dir = work.join("base");
-    let port_dir = work.join("port");
+    let work = crate::util::temp::TempDir::new("opreker_port_boot")?;
+    let base_dir = work.path().join("base");
+    let port_dir = work.path().join("port");
     fs::create_dir_all(&base_dir)?;
     fs::create_dir_all(&port_dir)?;
 
-    let res = (|| -> Result<()> {
-        for (img, dir) in [(base_boot, &base_dir), (port_boot, &port_dir)] {
-            let head =
-                fs::read(img).with_context(|| format!("failed to read {}", img.display()))?;
-            let fmt = if head.starts_with(VENDOR_BOOT_MAGIC) {
-                "vendor_boot"
-            } else if head.starts_with(BOOT_MAGIC) {
-                "boot"
-            } else {
-                bail!("unsupported boot image {}", img.display());
-            };
-            let f = File::open(img)?;
-            let src = ImageSource::open(&f)?;
-            unpack_boot(img, &src, fmt, dir, true)?;
-        }
+    for (img, dir) in [(base_boot, &base_dir), (port_boot, &port_dir)] {
+        let head = fs::read(img).with_context(|| format!("failed to read {}", img.display()))?;
+        let fmt = if head.starts_with(VENDOR_BOOT_MAGIC) {
+            "vendor_boot"
+        } else if head.starts_with(BOOT_MAGIC) {
+            "boot"
+        } else {
+            bail!("unsupported boot image {}", img.display());
+        };
+        let f = File::open(img)?;
+        let src = ImageSource::open(&f)?;
+        unpack_boot(img, &src, fmt, dir, true)?;
+    }
 
-        let base_kernel = base_dir.join("boot").join("kernel");
-        let port_kernel = port_dir.join("boot").join("kernel");
-        if base_kernel.is_file() && port_kernel.is_file() {
-            fs::copy(&base_kernel, &port_kernel)?;
-        }
+    let base_kernel = base_dir.join("boot").join("kernel");
+    let port_kernel = port_dir.join("boot").join("kernel");
+    if base_kernel.is_file() && port_kernel.is_file() {
+        fs::copy(&base_kernel, &port_kernel)?;
+    }
 
-        if replace_fstab {
-            let base_rd = base_dir.join("ramdisk");
-            let port_rd = port_dir.join("ramdisk");
-            if base_rd.is_dir() && port_rd.is_dir() {
-                for entry in fs::read_dir(&base_rd)? {
-                    let entry = entry?;
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if name.to_ascii_lowercase().contains("fstab") && entry.path().is_file() {
-                        fs::copy(entry.path(), port_rd.join(&name))?;
-                    }
+    if replace_fstab {
+        let base_rd = base_dir.join("ramdisk");
+        let port_rd = port_dir.join("ramdisk");
+        if base_rd.is_dir() && port_rd.is_dir() {
+            for entry in fs::read_dir(&base_rd)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.to_ascii_lowercase().contains("fstab") && entry.path().is_file() {
+                    fs::copy(entry.path(), port_rd.join(&name))?;
                 }
             }
         }
+    }
 
-        if enable_adb {
-            for prop_rel in ["ramdisk/default.prop", "ramdisk/prop.default"] {
-                let p = port_dir.join(prop_rel);
-                if p.is_file() {
-                    let text = fs::read_to_string(&p)?;
-                    let mut updates = BTreeMap::new();
-                    updates.insert("ro.secure".to_string(), "0".to_string());
-                    updates.insert("ro.adb.secure".to_string(), "0".to_string());
-                    updates.insert("ro.debuggable".to_string(), "1".to_string());
-                    updates.insert("persist.sys.usb.config".to_string(), "mtp,adb".to_string());
-                    fs::write(&p, update_props_text(&text, &updates))?;
-                }
+    if enable_adb {
+        for prop_rel in ["ramdisk/default.prop", "ramdisk/prop.default"] {
+            let p = port_dir.join(prop_rel);
+            if p.is_file() {
+                let text = fs::read_to_string(&p)?;
+                let mut updates = BTreeMap::new();
+                updates.insert("ro.secure".to_string(), "0".to_string());
+                updates.insert("ro.adb.secure".to_string(), "0".to_string());
+                updates.insert("ro.debuggable".to_string(), "1".to_string());
+                updates.insert("persist.sys.usb.config".to_string(), "mtp,adb".to_string());
+                fs::write(&p, update_props_text(&text, &updates))?;
             }
         }
+    }
 
-        repack_boot(&port_dir, out_boot)?;
-        info!(out = %out_boot.display(), "port.boot.complete");
-        Ok(())
-    })();
-
-    let _ = fs::remove_dir_all(&work);
-    res
+    repack_boot(&port_dir, out_boot)?;
+    info!(out = %out_boot.display(), "port.boot.complete");
+    Ok(())
 }
 
 pub fn port_system_dir(

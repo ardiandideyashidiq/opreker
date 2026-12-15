@@ -80,7 +80,12 @@ fn mount_edit_and_surgical_repack_single_erofs() {
     // 2. Unmodified repack -> lossless passthrough (identical SHA-256)
     let passthrough = work.join("passthrough.img");
     let st = Command::new(opreker_bin())
-        .args(["repack", mnt.to_str().unwrap(), "-o", passthrough.to_str().unwrap()])
+        .args([
+            "repack",
+            mnt.to_str().unwrap(),
+            "-o",
+            passthrough.to_str().unwrap(),
+        ])
         .status()
         .unwrap();
     assert!(st.success(), "passthrough repack failed");
@@ -118,7 +123,12 @@ fn mount_edit_and_surgical_repack_single_erofs() {
     // 4. Surgical repack while mounted
     let repacked = work.join("vendor_mod.img");
     let st = Command::new(opreker_bin())
-        .args(["repack", mnt.to_str().unwrap(), "-o", repacked.to_str().unwrap()])
+        .args([
+            "repack",
+            mnt.to_str().unwrap(),
+            "-o",
+            repacked.to_str().unwrap(),
+        ])
         .status()
         .unwrap();
     assert!(st.success(), "surgical repack failed");
@@ -187,6 +197,8 @@ fn mount_edit_and_surgical_repack_single_erofs() {
     // Read-only mount rejects writes
     assert!(fs::write(verify_mnt.join("new.txt"), b"nope").is_err());
 
+    drop(_verify_guard);
+    drop(_guard);
     let _ = fs::remove_dir_all(&work);
 }
 
@@ -256,7 +268,12 @@ fn mount_edit_and_surgical_repack_super_img() {
 
     let repacked = work.join("super_mod.img");
     let st = Command::new(opreker_bin())
-        .args(["repack", mnt.to_str().unwrap(), "-o", repacked.to_str().unwrap()])
+        .args([
+            "repack",
+            mnt.to_str().unwrap(),
+            "-o",
+            repacked.to_str().unwrap(),
+        ])
         .status()
         .unwrap();
     assert!(st.success(), "surgical super repack failed");
@@ -287,5 +304,7 @@ fn mount_edit_and_surgical_repack_super_img() {
         "untouched-system"
     );
 
+    drop(_vguard);
+    drop(_guard);
     let _ = fs::remove_dir_all(&work);
 }

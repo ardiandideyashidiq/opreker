@@ -834,9 +834,17 @@ mod tests {
 
         let ov = build_bypass_cert2(&cert2, &hdr_h, &img_h, CertBypassMode::Override).unwrap();
         assert_eq!(ov[0], 0xA0);
-        assert!(ov.ends_with(&cert2));
+        let (_, _, _, ov_tlv_end) = parse_der_tlv(&ov, 0).unwrap();
+        assert_eq!(&ov[ov_tlv_end..], cert2.as_slice());
+        assert!(ov[..ov_tlv_end].windows(32).any(|w| w == hdr_h));
+        assert!(ov[..ov_tlv_end].windows(32).any(|w| w == img_h));
 
         let wr = build_bypass_cert2(&cert2, &hdr_h, &img_h, CertBypassMode::Wrap).unwrap();
         assert_eq!(wr[0], 0x03);
+        let (_, _, _, wr_first_end) = parse_der_tlv(&wr, 0).unwrap();
+        let forged = &wr[wr_first_end..];
+        let children = parse_cert2_inner_children(forged).unwrap();
+        assert_eq!(&forged[children[10].2 + 1..children[10].3], &img_h);
+        assert_eq!(&forged[children[14].2 + 1..children[14].3], &hdr_h);
     }
 }
