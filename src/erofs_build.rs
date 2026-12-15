@@ -1,5 +1,6 @@
 use crate::erofs::{ErofsVolume, FileManifestEntry, XattrEntry};
 use anyhow::{Context, Result, bail};
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -9,6 +10,7 @@ const EROFS_SUPER_OFFSET: u64 = 1024;
 const EROFS_SUPER_MAGIC: u32 = 0xE0F5_E1E2;
 const EROFS_BLKSZBITS: u8 = 12;
 const EROFS_BLKSIZE: usize = 1 << EROFS_BLKSZBITS; // 4096
+static ZERO_BLK: [u8; EROFS_BLKSIZE] = [0u8; EROFS_BLKSIZE];
 
 const EROFS_FEATURE_INCOMPAT_LZ4_0PADDING: u32 = 0x0001;
 
@@ -209,6 +211,20 @@ impl VolScratch {
     }
 }
 
+struct WorkerScratch {
+    vol: VolScratch,
+    comp_scratch: Vec<u8>,
+}
+
+impl WorkerScratch {
+    fn new() -> Self {
+        Self {
+            vol: VolScratch::new(),
+            comp_scratch: vec![0u8; lz4_flex::block::get_maximum_output_size(8 * EROFS_BLKSIZE)],
+        }
+    }
+}
+
 fn read_payload_bytes(
     payload: &ErofsPayload,
     vol: Option<&ErofsVolume<'_>>,
@@ -240,19 +256,23 @@ fn read_payload_bytes(
     }
 }
 
-struct CompressedPcluster {
+struct PclusterMeta {
     lcn_start: usize,
     lcn_count: usize,
     plain: bool,
-    block_bytes: Vec<u8>, // always 4096 bytes
 }
 
-fn try_compress_lz4_file(data: &[u8]) -> Option<(Vec<CompressedPcluster>, Vec<u8>)> {
+fn try_compress_lz4_file(
+    data: &[u8],
+    comp_scratch: &mut [u8],
+) -> Option<(Vec<PclusterMeta>, Vec<u8>, Vec<u8>)> {
     if data.is_empty() {
         return None;
     }
     let totalidx = data.len().div_ceil(EROFS_BLKSIZE);
-    let mut pclusters = Vec::new();
+    let mut pclusters = Vec::with_capacity(totalidx);
+    // Reserve worst-case contiguous arena (totalidx - 1 blocks, since we abort if >= totalidx).
+    let mut arena = Vec::with_capacity((totalidx - 1) * EROFS_BLKSIZE);
     let mut lcn = 0usize;
 
     while lcn < totalidx {
@@ -260,57 +280,57 @@ fn try_compress_lz4_file(data: &[u8]) -> Option<(Vec<CompressedPcluster>, Vec<u8
         let rem = data.len() - start;
         let max_blocks = rem.div_ceil(EROFS_BLKSIZE).min(8);
 
-        let mut chosen: Option<(usize, Vec<u8>)> = None;
+        let mut chosen: Option<(usize, usize)> = None;
         // Greedily try 8, 4, 2, 1 logical blocks into a single 4096-byte physical pcluster.
         for try_blocks in [8usize, 4, 2, 1] {
             let k = try_blocks.min(max_blocks);
             if k == 0 {
                 continue;
             }
-            if chosen.as_ref().is_some_and(|(ck, _)| *ck >= k) {
+            if chosen.is_some_and(|(ck, _)| ck >= k) {
                 continue;
             }
             let end = (start + k * EROFS_BLKSIZE).min(data.len());
-            let comp = lz4_flex::block::compress(&data[start..end]);
-            if comp.len() < EROFS_BLKSIZE && !comp.is_empty() {
-                chosen = Some((k, comp));
+            if let Ok(comp_len) = lz4_flex::block::compress_into(&data[start..end], comp_scratch)
+                && comp_len < EROFS_BLKSIZE
+                && comp_len > 0
+            {
+                chosen = Some((k, comp_len));
                 break;
             }
         }
 
-        if let Some((k, comp)) = chosen {
-            let mut blk = vec![0u8; EROFS_BLKSIZE];
-            let pad = EROFS_BLKSIZE - comp.len();
-            blk[pad..].copy_from_slice(&comp);
-            pclusters.push(CompressedPcluster {
+        if pclusters.len() + 1 >= totalidx {
+            // Cannot achieve fewer physical blocks than uncompressed.
+            return None;
+        }
+
+        let blk_off = arena.len();
+        arena.resize(blk_off + EROFS_BLKSIZE, 0);
+        if let Some((k, comp_len)) = chosen {
+            let pad = EROFS_BLKSIZE - comp_len;
+            arena[blk_off + pad..blk_off + EROFS_BLKSIZE]
+                .copy_from_slice(&comp_scratch[..comp_len]);
+            pclusters.push(PclusterMeta {
                 lcn_start: lcn,
                 lcn_count: k,
                 plain: false,
-                block_bytes: blk,
             });
             lcn += k;
         } else {
             let end = (start + EROFS_BLKSIZE).min(data.len());
-            let mut blk = vec![0u8; EROFS_BLKSIZE];
-            blk[..end - start].copy_from_slice(&data[start..end]);
-            pclusters.push(CompressedPcluster {
+            arena[blk_off..blk_off + (end - start)].copy_from_slice(&data[start..end]);
+            pclusters.push(PclusterMeta {
                 lcn_start: lcn,
                 lcn_count: 1,
                 plain: true,
-                block_bytes: blk,
             });
             lcn += 1;
         }
     }
 
-    let uncomp_blocks = totalidx;
-    if pclusters.len() >= uncomp_blocks {
-        return None;
-    }
-
     // Build z_erofs_map_header (8 bytes) + totalidx * 8 bytes (blkaddrs filled later).
     let mut map = vec![0u8; 8 + totalidx * 8];
-    // h_advise = 0, h_algorithmtype = 0 (LZ4), h_clusterbits = 0
     for pc in &pclusters {
         let head_off = 8 + pc.lcn_start * 8;
         let ltype = if pc.plain {
@@ -319,7 +339,6 @@ fn try_compress_lz4_file(data: &[u8]) -> Option<(Vec<CompressedPcluster>, Vec<u8
             Z_EROFS_LCLUSTER_TYPE_HEAD1
         };
         map[head_off..head_off + 2].copy_from_slice(&ltype.to_le_bytes());
-        // clusterofs = 0
         for d in 1..pc.lcn_count {
             let nh_off = 8 + (pc.lcn_start + d) * 8;
             map[nh_off..nh_off + 2].copy_from_slice(&Z_EROFS_LCLUSTER_TYPE_NONHEAD.to_le_bytes());
@@ -327,7 +346,45 @@ fn try_compress_lz4_file(data: &[u8]) -> Option<(Vec<CompressedPcluster>, Vec<u8
         }
     }
 
-    Some((pclusters, map))
+    Some((pclusters, arena, map))
+}
+
+fn calc_dir_size(sorted_children: &[(String, usize, u8)]) -> u64 {
+    // "." (1B) and ".." (2B) are always first after sorting ('.' = 0x2e).
+    let mut idx = 0usize;
+    let total_entries = sorted_children.len() + 2;
+    let mut total_bytes = 0usize;
+    let name_len_at = |i: usize| -> usize {
+        if i == 0 {
+            1
+        } else if i == 1 {
+            2
+        } else {
+            sorted_children[i - 2].0.len()
+        }
+    };
+    while idx < total_entries {
+        let mut count = 0usize;
+        let mut names_len = 0usize;
+        while idx + count < total_entries {
+            let nl = name_len_at(idx + count);
+            if (count + 1) * 12 + names_len + nl > EROFS_BLKSIZE {
+                break;
+            }
+            count += 1;
+            names_len += nl;
+        }
+        if count == 0 {
+            break;
+        }
+        idx += count;
+        if idx == total_entries {
+            total_bytes += count * 12 + names_len;
+        } else {
+            total_bytes += EROFS_BLKSIZE;
+        }
+    }
+    total_bytes as u64
 }
 
 fn serialize_dir_blocks(own_nid: u64, parent_nid: u64, children: &[(String, u64, u8)]) -> Vec<u8> {
@@ -536,18 +593,12 @@ pub fn build_erofs_image(
         }
     }
 
-    // Compute directory sizes from sorted children.
+    // Compute directory sizes from sorted children without allocating buffers.
     for node in &mut nodes {
         if (node.mode & S_IFMT) == S_IFDIR {
             node.children
                 .sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-            let dummy_children: Vec<(String, u64, u8)> = node
-                .children
-                .iter()
-                .map(|(n, cidx, ft)| (n.clone(), *cidx as u64, *ft))
-                .collect();
-            let dir_bytes = serialize_dir_blocks(0, 0, &dummy_children);
-            node.size = dir_bytes.len() as u64;
+            node.size = calc_dir_size(&node.children);
         }
     }
 
@@ -560,13 +611,13 @@ pub fn build_erofs_image(
     let file = File::create(out_img)?;
     let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
     // Reserve block 0 for superblock.
-    writer.write_all(&[0u8; EROFS_BLKSIZE])?;
+    writer.write_all(&ZERO_BLK)?;
     let mut next_data_blk: u32 = 1;
-    let mut vs = VolScratch::new();
     let mut used_lz4 = false;
 
-    // Step A: Stream regular file and symlink payloads into data blocks starting at block 1.
-    for node in &mut nodes {
+    // Step A1: Stream symlink payloads into data blocks.
+    let mut reg_indices = Vec::new();
+    for (idx, node) in nodes.iter_mut().enumerate() {
         let ftype = node.mode & S_IFMT;
         if ftype == S_IFLNK {
             let target = node.symlink_target.as_deref().unwrap_or("");
@@ -593,7 +644,7 @@ pub fn build_erofs_image(
                         writer.write_all(&bytes[s..e])?;
                         if e - s < EROFS_BLKSIZE {
                             let pad = EROFS_BLKSIZE - (e - s);
-                            writer.write_all(&vec![0u8; pad])?;
+                            writer.write_all(&ZERO_BLK[..pad])?;
                         }
                         next_data_blk += 1;
                     }
@@ -605,66 +656,113 @@ pub fn build_erofs_image(
                     node.datalayout = EROFS_INODE_FLAT_PLAIN;
                 }
             }
-            continue;
+        } else if ftype == S_IFREG {
+            reg_indices.push(idx);
         }
+    }
 
-        if ftype != S_IFREG {
-            continue;
-        }
+    // Step A2: Read & compress regular files in parallel batches, streaming blocks sequentially.
+    enum PreparedFile {
+        Empty,
+        Compressed {
+            size: u64,
+            pclusters: Vec<PclusterMeta>,
+            arena: Vec<u8>,
+            map: Vec<u8>,
+        },
+        Uncompressed {
+            data: Vec<u8>,
+        },
+    }
 
-        let data = read_payload_bytes(&node.payload, vol, &mut vs)?;
-        node.size = data.len() as u64;
-        if data.is_empty() {
-            node.datalayout = EROFS_INODE_FLAT_PLAIN;
-            node.u_raw = 0;
-            continue;
-        }
+    const BATCH_SIZE: usize = 64;
+    for batch in reg_indices.chunks(BATCH_SIZE) {
+        let prepared: Vec<(usize, Result<PreparedFile>)> = batch
+            .par_iter()
+            .map_init(WorkerScratch::new, |ws, &idx| {
+                let node = &nodes[idx];
+                let res = (|| -> Result<PreparedFile> {
+                    let data = read_payload_bytes(&node.payload, vol, &mut ws.vol)?;
+                    if data.is_empty() {
+                        return Ok(PreparedFile::Empty);
+                    }
+                    if comp_mode == CompressMode::Lz4
+                        && data.len() > EROFS_BLKSIZE
+                        && let Some((pclusters, arena, map)) =
+                            try_compress_lz4_file(&data, &mut ws.comp_scratch)
+                    {
+                        return Ok(PreparedFile::Compressed {
+                            size: data.len() as u64,
+                            pclusters,
+                            arena,
+                            map,
+                        });
+                    }
+                    Ok(PreparedFile::Uncompressed { data })
+                })();
+                (idx, res)
+            })
+            .collect();
 
-        if comp_mode == CompressMode::Lz4
-            && data.len() > EROFS_BLKSIZE
-            && let Some((pclusters, mut map)) = try_compress_lz4_file(&data)
-        {
-            used_lz4 = true;
-            node.datalayout = EROFS_INODE_COMPRESSED_FULL;
-            node.u_raw = pclusters.len() as u32;
-            for pc in &pclusters {
-                let head_off = 8 + pc.lcn_start * 8;
-                map[head_off + 4..head_off + 8].copy_from_slice(&next_data_blk.to_le_bytes());
-                writer.write_all(&pc.block_bytes)?;
-                next_data_blk += 1;
-            }
-            node.comp_map = map;
-            continue;
-        }
-
-        // Uncompressed FLAT_INLINE or FLAT_PLAIN.
-        let nblocks = data.len() / EROFS_BLKSIZE;
-        let tail = data.len() % EROFS_BLKSIZE;
-        let can_inline =
-            tail > 0 && EROFS_INODE_EXTENDED_SIZE + node.xattr_blob.len() + tail <= EROFS_BLKSIZE;
-        if nblocks > 0 || !can_inline {
-            let write_blks = if can_inline {
-                nblocks
-            } else {
-                data.len().div_ceil(EROFS_BLKSIZE)
-            };
-            node.u_raw = next_data_blk;
-            for b in 0..write_blks {
-                let s = b * EROFS_BLKSIZE;
-                let e = (s + EROFS_BLKSIZE).min(data.len());
-                writer.write_all(&data[s..e])?;
-                if e - s < EROFS_BLKSIZE {
-                    let pad = EROFS_BLKSIZE - (e - s);
-                    writer.write_all(&vec![0u8; pad])?;
+        for (idx, res) in prepared {
+            let item = res?;
+            let node = &mut nodes[idx];
+            match item {
+                PreparedFile::Empty => {
+                    node.size = 0;
+                    node.datalayout = EROFS_INODE_FLAT_PLAIN;
+                    node.u_raw = 0;
                 }
-                next_data_blk += 1;
+                PreparedFile::Compressed {
+                    size,
+                    pclusters,
+                    arena,
+                    mut map,
+                } => {
+                    used_lz4 = true;
+                    node.size = size;
+                    node.datalayout = EROFS_INODE_COMPRESSED_FULL;
+                    node.u_raw = pclusters.len() as u32;
+                    for pc in &pclusters {
+                        let head_off = 8 + pc.lcn_start * 8;
+                        map[head_off + 4..head_off + 8]
+                            .copy_from_slice(&next_data_blk.to_le_bytes());
+                        next_data_blk += 1;
+                    }
+                    writer.write_all(&arena)?;
+                    node.comp_map = map;
+                }
+                PreparedFile::Uncompressed { data } => {
+                    node.size = data.len() as u64;
+                    let nblocks = data.len() / EROFS_BLKSIZE;
+                    let tail = data.len() % EROFS_BLKSIZE;
+                    let can_inline = tail > 0
+                        && EROFS_INODE_EXTENDED_SIZE + node.xattr_blob.len() + tail
+                            <= EROFS_BLKSIZE;
+                    if nblocks > 0 || !can_inline {
+                        let write_len = if can_inline {
+                            nblocks * EROFS_BLKSIZE
+                        } else {
+                            data.len()
+                        };
+                        if write_len > 0 {
+                            node.u_raw = next_data_blk;
+                            writer.write_all(&data[..write_len])?;
+                            let rem = write_len % EROFS_BLKSIZE;
+                            if rem != 0 {
+                                writer.write_all(&ZERO_BLK[..EROFS_BLKSIZE - rem])?;
+                            }
+                            next_data_blk += write_len.div_ceil(EROFS_BLKSIZE) as u32;
+                        }
+                    }
+                    if can_inline {
+                        node.datalayout = EROFS_INODE_FLAT_INLINE;
+                        node.inline_tail = data[nblocks * EROFS_BLKSIZE..].to_vec();
+                    } else {
+                        node.datalayout = EROFS_INODE_FLAT_PLAIN;
+                    }
+                }
             }
-        }
-        if can_inline {
-            node.datalayout = EROFS_INODE_FLAT_INLINE;
-            node.inline_tail = data[nblocks * EROFS_BLKSIZE..].to_vec();
-        } else {
-            node.datalayout = EROFS_INODE_FLAT_PLAIN;
         }
     }
 
@@ -736,7 +834,7 @@ pub fn build_erofs_image(
                 writer.write_all(&dir_bytes[s..e])?;
                 if e - s < EROFS_BLKSIZE {
                     let pad = EROFS_BLKSIZE - (e - s);
-                    writer.write_all(&vec![0u8; pad])?;
+                    writer.write_all(&ZERO_BLK[..pad])?;
                 }
                 next_data_blk += 1;
             }
