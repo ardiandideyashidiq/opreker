@@ -1,10 +1,11 @@
 # AGENTS.md (opreker)
 
 ## What this is
-- Single-package pure-Rust CLI (`Cargo.toml`, edition 2024, binary `opreker`) for Android firmware, filesystem, and bootloader handling (`inspect`, `unpack`, `repack`, `dump`, `mount`, `umount`, `status`, `convert`, `simg2img`/`img2simg`/`split-sparse`, `merge-super`/`merge-qcom`, `sdat2img`/`img2sdat`, `pack-payload`, `resize-ext4`, `trim-raw`, `patch-fstab`, `patch-contexts`, `selinux-audit`, `te2cil`, `magisk-patch`, `ksu-patch`, `lk-patch`, `port-rom`).
+- Single-package pure-Rust CLI (`Cargo.toml`, edition 2024, binary `opreker` with alias `opr`, `default-run = "opreker"`) for Android firmware, filesystem, bootloader, and device handling (`inspect`, `unpack`, `repack`, `dump`, `mount`, `umount`, `status`, `convert`, `simg2img`/`img2simg`/`split-sparse`, `merge-super`/`merge-qcom`, `sdat2img`/`img2sdat`, `pack-payload`, `resize-ext4`, `trim-raw`, `patch-fstab`, `patch-contexts`, `selinux-audit`, `te2cil`, `magisk-patch`, `ksu-patch`, `lk-patch`, `port-rom`, `adb`, `fastboot`).
 - Module layout:
   - `src/cli/` — CLI orchestration (`unpack.rs`, `dump.rs`)
   - `src/core/` — `baseline.rs`, `format.rs`, `inspect.rs`, `repack.rs`, `mount.rs`, `overlay.rs`
+  - `src/device/` — pure-Rust device transport (`adb.rs` via `adb_client`, `fastboot.rs` via `nusb`)
   - `src/fs/` — pure-Rust filesystem readers/builders (`erofs`, `erofs_build`, `ext4`, `ext4_build`, `f2fs`, `f2fs_build`, `romfs`, `squashfs`)
   - `src/formats/` — container/firmware formats (`sparse`, `lp`, `boot`, `ramdisk`, `dtbo`, `avb`, `boot_artifacts`, `payload`, `sdat`, `merge`, `logo`, `splash`, `amlogic`, `rockchip`, `kdz`, `pac`, `ofp`, `ozip`, `vendor_fmt`, `archive`, `unzip`)
   - `src/patch/` — ROM/bootloader patchers (`magisk`, `kernelsu`, `lk`, `fstab`, `selinux`, `port`)
@@ -13,10 +14,10 @@
 ## Commands
 - Build/check: `cargo check` | `cargo build` | `cargo build --release`
 - Format/lint: `rustfmt --edition 2024 <files>` | `cargo clippy --all-targets --all-features -D warnings`
-- Tests: `cargo test --release` (73 tests across 5 suites)
+- Tests: `cargo test --release` (138 tests across 6 suites)
 
 ## Runtime/tooling dependencies
-- Core `unpack`/`repack`/`convert`/`patch` paths are **pure Rust** (no external `mkfs.erofs`, `lpmake`, `simg2img`, `magiskboot`, `avbtool`, or `dtc` required at runtime).
+- Core `unpack`/`repack`/`convert`/`patch`/`adb`/`fastboot` paths are **pure Rust** (no external `mkfs.erofs`, `lpmake`, `simg2img`, `magiskboot`, `avbtool`, `dtc`, `adb`, or `fastboot` binaries required at runtime).
 - `mount` uses FUSE (`fuser`); `umount` shells out to `fusermount3`/`fusermount`.
 - Integration test fixtures in `tests/lossless_repack.rs`, `tests/mount_repack.rs`, and `tests/ext4_format.rs` still invoke `mkfs.erofs`/`lpmake`/`mke2fs` to generate reference fixtures.
 
@@ -27,3 +28,4 @@
 - **Commits**: commit distinct features in sequence using a 5W1H commit message (`What / Why / Where / When / Who / How`).
 - `--jobs` initializes the global Rayon pool once per process (do not pass `Some(n)` inside unit tests).
 - `tmp/` and `target/` are gitignored; never commit local firmware artifacts.
+- Upstream references, specifications, and crate attributions are tracked in `CREDITS.md`; update it when adding features inspired by external repos.
