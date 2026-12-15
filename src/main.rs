@@ -1,5 +1,6 @@
 mod cli;
 mod core;
+mod device;
 mod formats;
 mod fs;
 mod patch;
@@ -431,6 +432,65 @@ enum Commands {
         #[arg(short, long)]
         jobs: Option<usize>,
     },
+    /// Pure-Rust Android Fastboot client over USB (nusb)
+    Fastboot {
+        /// Target device serial number (optional)
+        #[arg(short, long)]
+        serial: Option<String>,
+        #[command(subcommand)]
+        action: FastbootCmd,
+    },
+    /// Pure-Rust Android Debug Bridge (ADB) client (TCP/IP + ADB server + USB enumeration)
+    Adb {
+        /// Target device serial number (optional)
+        #[arg(short, long)]
+        serial: Option<String>,
+        /// Connect directly via ADB over TCP/IP (e.g. 192.168.1.50:5555)
+        #[arg(long)]
+        tcp: Option<String>,
+        #[command(subcommand)]
+        action: AdbCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum FastbootCmd {
+    /// List connected fastboot devices
+    Devices,
+    /// Query a bootloader variable (e.g. all, product, current-slot, unlocked)
+    Getvar { var: String },
+    /// Flash an image file to a partition
+    Flash { partition: String, image: PathBuf },
+    /// Erase a partition
+    Erase { partition: String },
+    /// Temporarily boot a boot.img without flashing
+    Boot { image: PathBuf },
+    /// Reboot device (optional target: bootloader, fastboot, recovery)
+    Reboot { target: Option<String> },
+    /// Set active A/B slot (a or b)
+    SetActive { slot: String },
+    /// Run a fastboot oem command
+    Oem { args: Vec<String> },
+    /// Run a fastboot flashing command (unlock, lock, get_unlock_ability)
+    Flashing { args: Vec<String> },
+    /// Send a raw fastboot protocol command
+    Raw { command: String },
+}
+
+#[derive(Subcommand)]
+enum AdbCmd {
+    /// List connected ADB devices
+    Devices,
+    /// Run a shell command on the device
+    Shell { cmd: Vec<String> },
+    /// Push a local file to the device
+    Push { local: PathBuf, remote: String },
+    /// Pull a remote file from the device
+    Pull { remote: String, local: PathBuf },
+    /// Install an APK on the device
+    Install { apk: PathBuf },
+    /// Reboot device (optional target: system, bootloader, recovery, fastboot, sideload)
+    Reboot { target: Option<String> },
 }
 
 fn main() -> Result<()> {
@@ -730,5 +790,48 @@ fn main() -> Result<()> {
             resume,
             jobs,
         } => cli::dump::run_dump(&input, out.as_deref(), resume, jobs).map(|_| ()),
+        Commands::Fastboot { serial, action } => {
+            let s = serial.as_deref();
+            match action {
+                FastbootCmd::Devices => device::fastboot::run_fastboot_devices(),
+                FastbootCmd::Getvar { var } => device::fastboot::run_fastboot_getvar(s, &var),
+                FastbootCmd::Flash { partition, image } => {
+                    device::fastboot::run_fastboot_flash(s, &partition, &image)
+                }
+                FastbootCmd::Erase { partition } => {
+                    device::fastboot::run_fastboot_erase(s, &partition)
+                }
+                FastbootCmd::Boot { image } => device::fastboot::run_fastboot_boot(s, &image),
+                FastbootCmd::Reboot { target } => {
+                    device::fastboot::run_fastboot_reboot(s, target.as_deref())
+                }
+                FastbootCmd::SetActive { slot } => {
+                    device::fastboot::run_fastboot_raw(s, &format!("set_active:{slot}"))
+                }
+                FastbootCmd::Oem { args } => {
+                    device::fastboot::run_fastboot_raw(s, &format!("oem {}", args.join(" ")))
+                }
+                FastbootCmd::Flashing { args } => {
+                    device::fastboot::run_fastboot_raw(s, &format!("flashing {}", args.join(" ")))
+                }
+                FastbootCmd::Raw { command } => device::fastboot::run_fastboot_raw(s, &command),
+            }
+        }
+        Commands::Adb {
+            serial,
+            tcp,
+            action,
+        } => {
+            let s = serial.as_deref();
+            let t = tcp.as_deref();
+            match action {
+                AdbCmd::Devices => device::adb::run_adb_devices(),
+                AdbCmd::Shell { cmd } => device::adb::run_adb_shell(s, t, &cmd),
+                AdbCmd::Push { local, remote } => device::adb::run_adb_push(s, t, &local, &remote),
+                AdbCmd::Pull { remote, local } => device::adb::run_adb_pull(s, t, &remote, &local),
+                AdbCmd::Install { apk } => device::adb::run_adb_install(s, t, &apk),
+                AdbCmd::Reboot { target } => device::adb::run_adb_reboot(s, t, target.as_deref()),
+            }
+        }
     }
 }
