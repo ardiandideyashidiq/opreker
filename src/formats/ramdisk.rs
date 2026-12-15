@@ -502,7 +502,18 @@ fn hash_extra_cpio_entries(
 }
 
 fn write_hex8(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(format!("{value:08x}").as_bytes());
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let buf = [
+        HEX[((value >> 28) & 0xF) as usize],
+        HEX[((value >> 24) & 0xF) as usize],
+        HEX[((value >> 20) & 0xF) as usize],
+        HEX[((value >> 16) & 0xF) as usize],
+        HEX[((value >> 12) & 0xF) as usize],
+        HEX[((value >> 8) & 0xF) as usize],
+        HEX[((value >> 4) & 0xF) as usize],
+        HEX[(value & 0xF) as usize],
+    ];
+    out.extend_from_slice(&buf);
 }
 
 fn walk_extra_entries(

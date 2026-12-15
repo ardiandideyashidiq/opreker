@@ -146,8 +146,13 @@ pub fn run_ksu_patch(
     out_opt: Option<&Path>,
     opts: &KsuPatchOptions,
 ) -> Result<KsuPatchReport> {
-    let raw_boot = fs::read(boot_img)
-        .with_context(|| format!("failed to read boot image {}", boot_img.display()))?;
+    use std::io::Read;
+
+    let mut head = [0u8; 8];
+    File::open(boot_img)
+        .with_context(|| format!("failed to open boot image {}", boot_img.display()))?
+        .read_exact(&mut head)
+        .with_context(|| format!("failed to read header of {}", boot_img.display()))?;
 
     let out_path = match out_opt {
         Some(p) => p.to_path_buf(),
@@ -166,9 +171,9 @@ pub fn run_ksu_patch(
     let work = TempDir::new("opreker_ksu")?;
     let work_dir = work.path();
 
-    let fmt = if raw_boot.starts_with(VENDOR_BOOT_MAGIC) {
+    let fmt = if &head == VENDOR_BOOT_MAGIC {
         "vendor_boot"
-    } else if raw_boot.starts_with(BOOT_MAGIC) {
+    } else if &head == BOOT_MAGIC {
         "boot"
     } else {
         bail!("unsupported boot image format for {}", boot_img.display());

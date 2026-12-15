@@ -601,21 +601,78 @@ pub fn run_simg2img(input: &Path, out_path: &Path) -> Result<u64> {
     Ok(total)
 }
 
-enum SparseOp {
-    Raw(Vec<u8>),
-    Fill(u32, u32),
-    DontCare(u32),
+enum PendingChunk {
+    None,
+    Raw { hdr_pos: u64, blocks: u32 },
+    Fill { val: u32, blocks: u32 },
+    DontCare { blocks: u32 },
 }
 
-fn encode_sparse_slice(
+fn write_chunk_hdr<W: std::io::Write>(
+    w: &mut W,
+    ctype: u16,
+    blocks: u32,
+    total_sz: u32,
+) -> Result<()> {
+    let mut h = [0u8; CHUNK_HEADER_SIZE];
+    h[0..2].copy_from_slice(&ctype.to_le_bytes());
+    h[4..8].copy_from_slice(&blocks.to_le_bytes());
+    h[8..12].copy_from_slice(&total_sz.to_le_bytes());
+    w.write_all(&h)?;
+    Ok(())
+}
+
+/// Streams a slice of `src` as a valid Android sparse image directly to `out_path` in O(1) RAM.
+fn write_sparse_slice(
     src: &ImageSource,
     start_block: u64,
     num_blocks: u64,
     block_size: u32,
-) -> Result<Vec<u8>> {
+    out_path: &Path,
+) -> Result<u64> {
+    use std::io::{BufWriter, Seek, SeekFrom, Write};
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut w = BufWriter::with_capacity(4 * 1024 * 1024, File::create(out_path)?);
+    // Placeholder 28-byte sparse header
+    w.write_all(&[0u8; SPARSE_HEADER_SIZE])?;
+
     let bsz = block_size as usize;
-    let mut ops: Vec<SparseOp> = Vec::new();
     let mut blk_buf = vec![0u8; bsz];
+    let mut total_chunks = 0u32;
+    let mut pending = PendingChunk::None;
+
+    let flush_pending = |w: &mut BufWriter<File>,
+                         pending: &mut PendingChunk,
+                         total_chunks: &mut u32|
+     -> Result<()> {
+        match *pending {
+            PendingChunk::None => {}
+            PendingChunk::Raw { hdr_pos, blocks } => {
+                let end_pos = w.stream_position()?;
+                w.seek(SeekFrom::Start(hdr_pos))?;
+                let total_sz = (CHUNK_HEADER_SIZE as u64 + blocks as u64 * bsz as u64) as u32;
+                write_chunk_hdr(w, CHUNK_TYPE_RAW, blocks, total_sz)?;
+                w.seek(SeekFrom::Start(end_pos))?;
+                *total_chunks += 1;
+            }
+            PendingChunk::Fill { val, blocks } => {
+                write_chunk_hdr(w, CHUNK_TYPE_FILL, blocks, (CHUNK_HEADER_SIZE + 4) as u32)?;
+                w.write_all(&val.to_le_bytes())?;
+                *total_chunks += 1;
+            }
+            PendingChunk::DontCare { blocks } => {
+                write_chunk_hdr(w, CHUNK_TYPE_DONT_CARE, blocks, CHUNK_HEADER_SIZE as u32)?;
+                *total_chunks += 1;
+            }
+        }
+        *pending = PendingChunk::None;
+        Ok(())
+    };
 
     for b in 0..num_blocks {
         let off = (start_block + b) * block_size as u64;
@@ -625,69 +682,57 @@ fn encode_sparse_slice(
             src.read_at(off, &mut blk_buf[..avail])?;
         }
         if blk_buf.iter().all(|&x| x == 0) {
-            if let Some(SparseOp::DontCare(cnt)) = ops.last_mut() {
-                *cnt += 1;
+            if let PendingChunk::DontCare { blocks } = &mut pending {
+                *blocks += 1;
             } else {
-                ops.push(SparseOp::DontCare(1));
+                flush_pending(&mut w, &mut pending, &mut total_chunks)?;
+                pending = PendingChunk::DontCare { blocks: 1 };
             }
         } else {
             let first4 = u32::from_le_bytes(blk_buf[0..4].try_into().unwrap());
             let is_fill = blk_buf.chunks_exact(4).all(|c| c == &blk_buf[0..4]);
             if is_fill {
-                if let Some(SparseOp::Fill(v, cnt)) = ops.last_mut()
-                    && *v == first4
+                if let PendingChunk::Fill { val, blocks } = &mut pending
+                    && *val == first4
                 {
-                    *cnt += 1;
+                    *blocks += 1;
                     continue;
                 }
-                ops.push(SparseOp::Fill(first4, 1));
-            } else if let Some(SparseOp::Raw(buf)) = ops.last_mut() {
-                buf.extend_from_slice(&blk_buf);
+                flush_pending(&mut w, &mut pending, &mut total_chunks)?;
+                pending = PendingChunk::Fill {
+                    val: first4,
+                    blocks: 1,
+                };
             } else {
-                ops.push(SparseOp::Raw(blk_buf.clone()));
+                if let PendingChunk::Raw { blocks, .. } = &mut pending {
+                    *blocks += 1;
+                } else {
+                    flush_pending(&mut w, &mut pending, &mut total_chunks)?;
+                    let hdr_pos = w.stream_position()?;
+                    w.write_all(&[0u8; CHUNK_HEADER_SIZE])?;
+                    pending = PendingChunk::Raw { hdr_pos, blocks: 1 };
+                }
+                w.write_all(&blk_buf)?;
             }
         }
     }
+    flush_pending(&mut w, &mut pending, &mut total_chunks)?;
+    let final_len = w.stream_position()?;
 
-    let mut out = Vec::with_capacity(SPARSE_HEADER_SIZE + ops.len() * CHUNK_HEADER_SIZE);
-    out.extend_from_slice(&SPARSE_HEADER_MAGIC.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&(SPARSE_HEADER_SIZE as u16).to_le_bytes());
-    out.extend_from_slice(&(CHUNK_HEADER_SIZE as u16).to_le_bytes());
-    out.extend_from_slice(&block_size.to_le_bytes());
-    out.extend_from_slice(&(num_blocks as u32).to_le_bytes());
-    out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-
-    for op in &ops {
-        match op {
-            SparseOp::Raw(data) => {
-                let blocks = (data.len() / bsz) as u32;
-                let total_sz = (CHUNK_HEADER_SIZE + data.len()) as u32;
-                out.extend_from_slice(&CHUNK_TYPE_RAW.to_le_bytes());
-                out.extend_from_slice(&0u16.to_le_bytes());
-                out.extend_from_slice(&blocks.to_le_bytes());
-                out.extend_from_slice(&total_sz.to_le_bytes());
-                out.extend_from_slice(data);
-            }
-            SparseOp::Fill(val, blocks) => {
-                let total_sz = (CHUNK_HEADER_SIZE + 4) as u32;
-                out.extend_from_slice(&CHUNK_TYPE_FILL.to_le_bytes());
-                out.extend_from_slice(&0u16.to_le_bytes());
-                out.extend_from_slice(&blocks.to_le_bytes());
-                out.extend_from_slice(&total_sz.to_le_bytes());
-                out.extend_from_slice(&val.to_le_bytes());
-            }
-            SparseOp::DontCare(blocks) => {
-                out.extend_from_slice(&CHUNK_TYPE_DONT_CARE.to_le_bytes());
-                out.extend_from_slice(&0u16.to_le_bytes());
-                out.extend_from_slice(&blocks.to_le_bytes());
-                out.extend_from_slice(&(CHUNK_HEADER_SIZE as u32).to_le_bytes());
-            }
-        }
-    }
-    Ok(out)
+    // Patch final 28-byte sparse header at offset 0
+    w.seek(SeekFrom::Start(0))?;
+    let mut hdr = [0u8; SPARSE_HEADER_SIZE];
+    hdr[0..4].copy_from_slice(&SPARSE_HEADER_MAGIC.to_le_bytes());
+    hdr[4..6].copy_from_slice(&1u16.to_le_bytes());
+    hdr[6..8].copy_from_slice(&0u16.to_le_bytes());
+    hdr[8..10].copy_from_slice(&(SPARSE_HEADER_SIZE as u16).to_le_bytes());
+    hdr[10..12].copy_from_slice(&(CHUNK_HEADER_SIZE as u16).to_le_bytes());
+    hdr[12..16].copy_from_slice(&block_size.to_le_bytes());
+    hdr[16..20].copy_from_slice(&(num_blocks as u32).to_le_bytes());
+    hdr[20..24].copy_from_slice(&total_chunks.to_le_bytes());
+    w.write_all(&hdr)?;
+    w.flush()?;
+    Ok(final_len)
 }
 
 /// Converts a raw image into a single Android sparse image in pure Rust (`img2simg`).
@@ -696,17 +741,10 @@ pub fn run_img2simg(input: &Path, out_path: &Path, block_size: u32) -> Result<u6
     let file = File::open(input).with_context(|| format!("failed to open {}", input.display()))?;
     let src = ImageSource::open(&file)?;
     let total_blocks = src.len().div_ceil(bsz as u64);
-    let sparse = encode_sparse_slice(&src, 0, total_blocks, bsz)?;
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(out_path, &sparse)?;
-    Ok(sparse.len() as u64)
+    write_sparse_slice(&src, 0, total_blocks, bsz, out_path)
 }
 
-/// Splits a raw/sparse image into `<prefix>.sparsechunk.0`, `<prefix>.sparsechunk.1`, ...
+/// Splits a raw/sparse image into `<prefix>_sparsechunk.0`, `<prefix>_sparsechunk.1`, ...
 /// each bounded by `max_chunk_bytes` (rounded down to 4096-byte blocks).
 pub fn run_split_sparse(
     input: &Path,
@@ -735,9 +773,8 @@ pub fn run_split_sparse(
     let mut idx = 0usize;
     while start < total_blocks {
         let count = (total_blocks - start).min(blocks_per_chunk);
-        let bytes = encode_sparse_slice(&src, start, count, bsz)?;
         let chunk_path = out_dir.join(format!("{prefix}_sparsechunk.{idx}"));
-        std::fs::write(&chunk_path, bytes)?;
+        write_sparse_slice(&src, start, count, bsz, &chunk_path)?;
         out_files.push(chunk_path);
         start += count;
         idx += 1;

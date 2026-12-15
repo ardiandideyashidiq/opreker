@@ -94,8 +94,8 @@ fn copy_exact_blocks<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
     mut bytes: u64,
+    buf: &mut [u8],
 ) -> Result<()> {
-    let mut buf = vec![0u8; 256 * 1024];
     while bytes > 0 {
         let n = (bytes as usize).min(buf.len());
         reader.read_exact(&mut buf[..n])?;
@@ -174,12 +174,18 @@ pub fn run_sdat2img(
     };
 
     let mut written_blocks = 0u64;
+    let mut copy_buf = vec![0u8; 256 * 1024];
     for cmd in &cmds {
         if let TransferCmd::New(ranges) = cmd {
             for &(start, end) in ranges {
                 let blocks = end - start;
                 out_file.seek(SeekFrom::Start(start * BLOCK_SIZE))?;
-                copy_exact_blocks(&mut reader, &mut out_file, blocks * BLOCK_SIZE)?;
+                copy_exact_blocks(
+                    &mut reader,
+                    &mut out_file,
+                    blocks * BLOCK_SIZE,
+                    &mut copy_buf,
+                )?;
                 written_blocks += blocks;
             }
         }
