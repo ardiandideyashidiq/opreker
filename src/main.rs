@@ -8,6 +8,7 @@ mod erofs_build;
 mod ext4;
 mod f2fs;
 mod format;
+mod fstab;
 mod inspect;
 mod kdz;
 mod logo;
@@ -22,6 +23,7 @@ mod ramdisk;
 mod repack;
 mod rockchip;
 mod romfs;
+mod selinux;
 mod sparse;
 mod unzip;
 
@@ -159,6 +161,34 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_verify: bool,
     },
+    /// Patch fstab files to disable AVB and/or forced data encryption
+    PatchFstab {
+        /// Unpacked directory or fstab file path
+        target: PathBuf,
+        /// Remove AVB/verity flags (avb, avb=..., avb_keys=..., verify)
+        #[arg(long, default_value_t = false)]
+        avb: bool,
+        /// Remove encryption flags (fileencryption=..., forceencrypt, etc.)
+        #[arg(long, default_value_t = false)]
+        encrypt: bool,
+        /// Remove both AVB and encryption flags (default when neither --avb nor --encrypt is set)
+        #[arg(long, default_value_t = false)]
+        all: bool,
+    },
+    /// Generate SELinux allow rules (sepolicy.rule and sepolicy.cil) from AVC denied logs
+    SelinuxAudit {
+        /// Path to audit/dmesg/logcat log file containing avc: denied lines
+        log: PathBuf,
+        /// Output directory for sepolicy.rule and sepolicy.cil (defaults to current directory)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Optional target .cil file to append missing allow rules into
+        #[arg(long)]
+        apply: Option<PathBuf>,
+        /// Include untrusted_app denials (skipped by default)
+        #[arg(long, default_value_t = false)]
+        include_untrusted: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -238,6 +268,29 @@ fn main() -> Result<()> {
             jobs,
             no_verify,
         } => unzip::run_unzip(&archive, out.as_deref(), jobs, no_verify),
+        Commands::PatchFstab {
+            target,
+            avb,
+            encrypt,
+            all,
+        } => {
+            let (do_avb, do_encrypt) = if all || (!avb && !encrypt) {
+                (true, true)
+            } else {
+                (avb, encrypt)
+            };
+            fstab::run_patch_fstab(&target, do_avb, do_encrypt).map(|_| ())
+        }
+        Commands::SelinuxAudit {
+            log,
+            out,
+            apply,
+            include_untrusted,
+        } => {
+            let out_dir = out.unwrap_or_else(|| PathBuf::from("."));
+            selinux::run_selinux_audit(&log, &out_dir, apply.as_deref(), include_untrusted)
+                .map(|_| ())
+        }
     }
 }
 
