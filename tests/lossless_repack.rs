@@ -350,3 +350,150 @@ fn super_raw_unpack_repack_lossless_and_sparse_flag_and_config_edits() {
 
     let _ = fs::remove_dir_all(&work);
 }
+
+#[test]
+fn rebuilt_erofs_full_index_passes_reference_fsck() {
+    let work = temp_dir("opreker_it_erofs_fsck");
+    let src_dir = work.join("src");
+    fs::create_dir_all(src_dir.join("etc/nested")).unwrap();
+    fs::write(src_dir.join("etc/compressible.bin"), vec![b'A'; 256 * 1024]).unwrap();
+    let mut patterned = Vec::with_capacity(100_000);
+    for i in 0..100_000usize {
+        patterned.push(((i * 37 + i / 251) % 256) as u8);
+    }
+    fs::write(src_dir.join("etc/nested/patterned.bin"), &patterned).unwrap();
+    fs::write(src_dir.join("etc/small.txt"), b"small").unwrap();
+    fs::write(src_dir.join("!leading-punctuation"), b"sorted-before-dot").unwrap();
+    fs::create_dir_all(src_dir.join("many")).unwrap();
+    for i in 0..80 {
+        fs::write(
+            src_dir.join(format!("many/entry_{i:03}.txt")),
+            format!("entry {i}\n").repeat(20),
+        )
+        .unwrap();
+    }
+    std::os::unix::fs::symlink("etc/small.txt", src_dir.join("short-link")).unwrap();
+    std::os::unix::fs::symlink("target".repeat(400), src_dir.join("long-link")).unwrap();
+    fs::hard_link(
+        src_dir.join("etc/small.txt"),
+        src_dir.join("etc/small-hardlink.txt"),
+    )
+    .unwrap();
+    let fifo_path = src_dir.join("special_fifo");
+    let fifo_c = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o640) }, 0);
+
+    let orig_img = work.join("orig.img");
+    make_erofs_img(&src_dir, &orig_img);
+
+    let unpacked = work.join("unpacked");
+    let st = Command::new(opreker_bin())
+        .args([
+            "unpack",
+            orig_img.to_str().unwrap(),
+            "-o",
+            unpacked.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success(), "unpack failed");
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let fifo_meta = fs::symlink_metadata(unpacked.join("orig/special_fifo"))
+            .expect("unpack should materialize FIFO nodes");
+        assert!(fifo_meta.file_type().is_fifo());
+    }
+
+    fs::write(
+        unpacked.join("orig/etc/small.txt"),
+        b"edited-small-content-for-rebuild",
+    )
+    .unwrap();
+
+    let repacked_lz4 = work.join("repacked_lz4.img");
+    let st = Command::new(opreker_bin())
+        .args([
+            "repack",
+            unpacked.to_str().unwrap(),
+            "-z",
+            "lz4",
+            "-o",
+            repacked_lz4.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success(), "repack lz4 failed");
+
+    let repacked_none = work.join("repacked_none.img");
+    let st = Command::new(opreker_bin())
+        .args([
+            "repack",
+            unpacked.to_str().unwrap(),
+            "-z",
+            "none",
+            "-o",
+            repacked_none.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success(), "repack none failed");
+
+    for img in [&repacked_lz4, &repacked_none] {
+        let fsck = Command::new("fsck.erofs")
+            .arg(img)
+            .output()
+            .expect("failed to run fsck.erofs");
+        assert!(
+            fsck.status.success(),
+            "fsck.erofs rejected {}: {}{}",
+            img.display(),
+            String::from_utf8_lossy(&fsck.stdout),
+            String::from_utf8_lossy(&fsck.stderr)
+        );
+        let dump = Command::new("dump.erofs")
+            .arg("--path=/special_fifo")
+            .arg(img)
+            .output()
+            .expect("failed to run dump.erofs");
+        assert!(
+            dump.status.success(),
+            "dump.erofs failed for {}: {}{}",
+            img.display(),
+            String::from_utf8_lossy(&dump.stdout),
+            String::from_utf8_lossy(&dump.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&dump.stdout).contains("FIFO"),
+            "dump.erofs did not report FIFO for {}: {}",
+            img.display(),
+            String::from_utf8_lossy(&dump.stdout)
+        );
+    }
+
+    let extract_dir = work.join("fsck_extract");
+    fs::create_dir_all(&extract_dir).unwrap();
+    let st = Command::new("fsck.erofs")
+        .arg(format!("--extract={}", extract_dir.display()))
+        .arg(&repacked_lz4)
+        .status()
+        .expect("failed to run fsck.erofs --extract");
+    assert!(st.success(), "fsck.erofs extract failed");
+    assert_eq!(
+        fs::read(extract_dir.join("etc/small.txt")).unwrap(),
+        b"edited-small-content-for-rebuild"
+    );
+    assert_eq!(
+        fs::read(extract_dir.join("etc/compressible.bin")).unwrap(),
+        vec![b'A'; 256 * 1024]
+    );
+    assert_eq!(
+        fs::read(extract_dir.join("etc/nested/patterned.bin")).unwrap(),
+        patterned
+    );
+    assert_eq!(
+        fs::read_link(extract_dir.join("long-link")).unwrap(),
+        PathBuf::from("target".repeat(400))
+    );
+
+    let _ = fs::remove_dir_all(&work);
+}

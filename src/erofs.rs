@@ -521,12 +521,11 @@ impl<'a> ErofsVolume<'a> {
         let lclustersize = 1usize << lclusterbits;
 
         let totalidx = out_len.div_ceil(lclustersize);
-        let ebase = hdr_off + 8;
-
         let lclusters = if inode.datalayout == EROFS_INODE_COMPRESSED_FULL {
-            self.decode_full_lclusters(ebase, totalidx, scratch)?
+            // Legacy full-index layout reserves 8 bytes after the map header.
+            self.decode_full_lclusters(hdr_off + 16, totalidx, scratch)?
         } else {
-            self.decode_compact_lclusters(ebase, totalidx, advise, scratch)?
+            self.decode_compact_lclusters(hdr_off + 8, totalidx, advise, scratch)?
         };
 
         write_buf.clear();
@@ -766,12 +765,11 @@ impl<'a> ErofsVolume<'a> {
         let lclustersize = 1usize << lclusterbits;
 
         let totalidx = out.len().div_ceil(lclustersize);
-        let ebase = hdr_off + 8;
-
         let lclusters = if inode.datalayout == EROFS_INODE_COMPRESSED_FULL {
-            self.decode_full_lclusters(ebase, totalidx, scratch)?
+            // Legacy full-index layout reserves 8 bytes after the map header.
+            self.decode_full_lclusters(hdr_off + 16, totalidx, scratch)?
         } else {
-            self.decode_compact_lclusters(ebase, totalidx, advise, scratch)?
+            self.decode_compact_lclusters(hdr_off + 8, totalidx, advise, scratch)?
         };
 
         // Reconstruct physical clusters (pclusters) from lclusters and decompress each.
@@ -1227,9 +1225,18 @@ impl<'a> ErofsVolume<'a> {
                         }
                         S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK => {
                             rdev = Some(entry.inode.u_raw);
-                            if is_root {
-                                create_special_node(&full_path, entry.inode.mode, entry.inode.u_raw);
-                                apply_unix_metadata(&full_path, &entry.inode, &entry.xattrs, do_chown, do_xattrs);
+                            // FIFOs and sockets can be materialized unprivileged; device nodes
+                            // require root, in which case mknod fails harmlessly and the
+                            // manifest still records the node for later rebuilds.
+                            create_special_node(&full_path, entry.inode.mode, entry.inode.u_raw);
+                            if full_path.symlink_metadata().is_ok() {
+                                apply_unix_metadata(
+                                    &full_path,
+                                    &entry.inode,
+                                    &entry.xattrs,
+                                    do_chown,
+                                    do_xattrs,
+                                );
                             }
                         }
                         _ => {}
@@ -1851,17 +1858,17 @@ mod tests {
         img[xoff + 16..xoff + 20].copy_from_slice(b"test");
         img[xoff + 20..xoff + 22].copy_from_slice(&[0x0f, 0xa0]);
 
-        // z_erofs_map_header at 4248 (8 bytes): all 0 => algo=0 (LZ4), lclusterbits=12
-        // 3 full lclusters at 4256:
+        // Legacy full-index header at 4248 (16 bytes): all 0 => algo=0 (LZ4), lclusterbits=12
+        // 3 full lclusters at 4264:
         // lcn 0: NONHEAD (ltype=2) -> creates zero gap 0..4096 when lcn 1 starts at 4096!
-        let lc0 = 4256;
+        let lc0 = 4264;
         img[lc0..lc0 + 2].copy_from_slice(&(Z_EROFS_LCLUSTER_TYPE_NONHEAD as u16).to_le_bytes());
         // lcn 1: PLAIN (ltype=0), clusterofs=0, blkaddr=4
-        let lc1 = 4264;
+        let lc1 = 4272;
         img[lc1..lc1 + 2].copy_from_slice(&(Z_EROFS_LCLUSTER_TYPE_PLAIN as u16).to_le_bytes());
         img[lc1 + 4..lc1 + 8].copy_from_slice(&4u32.to_le_bytes());
         // lcn 2: HEAD1 (ltype=1), clusterofs=0, blkaddr=5
-        let lc2 = 4272;
+        let lc2 = 4280;
         img[lc2..lc2 + 2].copy_from_slice(&1u16.to_le_bytes());
         img[lc2 + 4..lc2 + 8].copy_from_slice(&5u32.to_le_bytes());
 

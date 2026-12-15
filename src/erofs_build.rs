@@ -21,6 +21,9 @@ const EROFS_INODE_FLAT_PLAIN: u16 = 0;
 const EROFS_INODE_COMPRESSED_FULL: u16 = 1;
 const EROFS_INODE_FLAT_INLINE: u16 = 2;
 
+// Legacy full-index header: 8-byte z_erofs_map_header plus 8 reserved bytes.
+const Z_EROFS_FULL_HEADER_SIZE: usize = 16;
+
 const Z_EROFS_LCLUSTER_TYPE_PLAIN: u16 = 0;
 const Z_EROFS_LCLUSTER_TYPE_HEAD1: u16 = 1;
 const Z_EROFS_LCLUSTER_TYPE_NONHEAD: u16 = 2;
@@ -329,10 +332,10 @@ fn try_compress_lz4_file(
         }
     }
 
-    // Build z_erofs_map_header (8 bytes) + totalidx * 8 bytes (blkaddrs filled later).
-    let mut map = vec![0u8; 8 + totalidx * 8];
+    // Build legacy full-index metadata: 16-byte header + totalidx * 8-byte indexes.
+    let mut map = vec![0u8; Z_EROFS_FULL_HEADER_SIZE + totalidx * 8];
     for pc in &pclusters {
-        let head_off = 8 + pc.lcn_start * 8;
+        let head_off = Z_EROFS_FULL_HEADER_SIZE + pc.lcn_start * 8;
         let ltype = if pc.plain {
             Z_EROFS_LCLUSTER_TYPE_PLAIN
         } else {
@@ -340,9 +343,11 @@ fn try_compress_lz4_file(
         };
         map[head_off..head_off + 2].copy_from_slice(&ltype.to_le_bytes());
         for d in 1..pc.lcn_count {
-            let nh_off = 8 + (pc.lcn_start + d) * 8;
+            let nh_off = Z_EROFS_FULL_HEADER_SIZE + (pc.lcn_start + d) * 8;
             map[nh_off..nh_off + 2].copy_from_slice(&Z_EROFS_LCLUSTER_TYPE_NONHEAD.to_le_bytes());
-            map[nh_off + 4..nh_off + 8].copy_from_slice(&(d as u32).to_le_bytes());
+            map[nh_off + 4..nh_off + 6].copy_from_slice(&(d as u16).to_le_bytes());
+            map[nh_off + 6..nh_off + 8]
+                .copy_from_slice(&((pc.lcn_count - d) as u16).to_le_bytes());
         }
     }
 
@@ -724,7 +729,7 @@ pub fn build_erofs_image(
                     node.datalayout = EROFS_INODE_COMPRESSED_FULL;
                     node.u_raw = pclusters.len() as u32;
                     for pc in &pclusters {
-                        let head_off = 8 + pc.lcn_start * 8;
+                        let head_off = Z_EROFS_FULL_HEADER_SIZE + pc.lcn_start * 8;
                         map[head_off + 4..head_off + 8]
                             .copy_from_slice(&next_data_blk.to_le_bytes());
                         next_data_blk += 1;
@@ -931,6 +936,35 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn compressed_full_index_uses_legacy_header_and_nonhead_deltas() {
+        let data = vec![b'A'; 8 * EROFS_BLKSIZE];
+        let mut comp_scratch =
+            vec![0u8; lz4_flex::block::get_maximum_output_size(8 * EROFS_BLKSIZE)];
+        let (pclusters, arena, map) = try_compress_lz4_file(&data, &mut comp_scratch).unwrap();
+        assert_eq!(pclusters.len(), 1);
+        assert_eq!(pclusters[0].lcn_start, 0);
+        assert_eq!(pclusters[0].lcn_count, 8);
+        assert_eq!(arena.len(), EROFS_BLKSIZE);
+        assert_eq!(map.len(), Z_EROFS_FULL_HEADER_SIZE + 8 * 8);
+        assert!(map[..Z_EROFS_FULL_HEADER_SIZE].iter().all(|&b| b == 0));
+        let head = &map[Z_EROFS_FULL_HEADER_SIZE..Z_EROFS_FULL_HEADER_SIZE + 8];
+        assert_eq!(
+            u16::from_le_bytes([head[0], head[1]]),
+            Z_EROFS_LCLUSTER_TYPE_HEAD1
+        );
+        for d in 1..8usize {
+            let off = Z_EROFS_FULL_HEADER_SIZE + d * 8;
+            let entry = &map[off..off + 8];
+            assert_eq!(
+                u16::from_le_bytes([entry[0], entry[1]]),
+                Z_EROFS_LCLUSTER_TYPE_NONHEAD
+            );
+            assert_eq!(u16::from_le_bytes([entry[4], entry[5]]), d as u16);
+            assert_eq!(u16::from_le_bytes([entry[6], entry[7]]), (8 - d) as u16);
+        }
     }
 
     #[test]

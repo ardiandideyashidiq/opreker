@@ -496,11 +496,22 @@ fn build_erofs_from_manifest(
             continue;
         }
         let full_path = part_dir.join(&m.path);
+        let ftype = m.mode & S_IFMT;
+        let is_special = matches!(ftype, S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK);
         if full_path.symlink_metadata().is_err() {
+            if is_special {
+                // Unprivileged extraction cannot materialize device nodes; preserve the
+                // manifest metadata so rebuilds still emit the original special file.
+                entries.push(ErofsBuildEntry {
+                    manifest: m.clone(),
+                    payload: ErofsPayload::None,
+                });
+                seen_paths.insert(m.path.clone());
+                continue;
+            }
             warn!(partition = part_name, path = %m.path, "repack.entry.missing_on_disk");
             continue;
         }
-        let ftype = m.mode & S_IFMT;
         let payload = if m.hardlink_target.is_some()
             || matches!(
                 ftype,
