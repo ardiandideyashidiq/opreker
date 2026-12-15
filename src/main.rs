@@ -13,7 +13,7 @@ pub(crate) use formats::{
 pub(crate) use fs::{erofs, erofs_build, ext4, ext4_build, f2fs, f2fs_build, romfs, squashfs};
 pub(crate) use patch::{fstab, kernelsu, lk, magisk, port, selinux};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use tracing::info;
@@ -22,7 +22,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser)]
 #[command(
     name = "opreker",
-    about = "Blazing-fast lossless Android image unpacker"
+    about = "Pure-Rust Android firmware, filesystem, and bootloader toolkit"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -39,7 +39,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Unpack a sparse/raw super.img or EROFS partition image losslessly
+    /// Unpack an Android firmware, filesystem, or bootloader image (super, erofs, ext4, f2fs, boot, payload, kdz, ofp, etc.)
     Unpack {
         /// Path to super.img or partition image
         image: PathBuf,
@@ -65,11 +65,11 @@ enum Commands {
         #[arg(long, conflicts_with = "deep")]
         no_deep: bool,
     },
-    /// Repack an unpacked directory back into a lossless super.img
+    /// Repack an unpacked directory or FUSE mountpoint back into an image (lossless passthrough when unmodified)
     Repack {
-        /// Path to unpacked directory (containing config/super_layout.json)
+        /// Path to unpacked directory or mountpoint
         dir: PathBuf,
-        /// Output super.img path
+        /// Output image path
         #[arg(short, long)]
         out: Option<PathBuf>,
         /// EROFS compression algorithm when rebuilding (e.g. lz4, lz4hc, zstd; defaults to lz4)
@@ -411,7 +411,7 @@ enum Commands {
         #[arg(long)]
         exclude: Vec<String>,
         /// Custom patches.json file
-        #[arg(short = 'j', long)]
+        #[arg(long)]
         patches: Option<PathBuf>,
         /// Perform a dry run without writing output
         #[arg(long, default_value_t = false)]
@@ -614,6 +614,7 @@ fn main() -> Result<()> {
             copy,
             no_props,
         } => {
+            let mut did_work = false;
             if let (Some(bb), Some(pb)) = (base_boot.as_deref(), port_boot.as_deref()) {
                 let out_boot = out.unwrap_or_else(|| {
                     pb.parent()
@@ -621,6 +622,7 @@ fn main() -> Result<()> {
                         .join("boot_ported.img")
                 });
                 port::port_boot_image(bb, pb, &out_boot, replace_fstab, enable_adb)?;
+                did_work = true;
             }
             if let (Some(bd), Some(pd)) = (base_dir.as_deref(), port_dir.as_deref()) {
                 let extra: Vec<String> = copy
@@ -632,6 +634,10 @@ fn main() -> Result<()> {
                     })
                     .unwrap_or_default();
                 port::port_system_dir(bd, pd, &extra, !no_props)?;
+                did_work = true;
+            }
+            if !did_work {
+                bail!("specify --base-boot & --port-boot and/or --base-dir & --port-dir");
             }
             Ok(())
         }
