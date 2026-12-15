@@ -1338,7 +1338,64 @@ fn inherit_selinux_xattr(
         }
         cur = parent;
     }
+    // Fallback RomTools heuristic for executable binaries in */bin/* when no sibling context exists.
+    if rel == "bin" || rel.starts_with("bin/") || rel.contains("/bin/") {
+        let ctx = if rel.starts_with("vendor/") || rel.starts_with("odm/") {
+            "u:object_r:vendor_qti_init_shell_exec:s0"
+        } else {
+            "u:object_r:system_file:s0"
+        };
+        let mut raw = ctx.as_bytes().to_vec();
+        raw.push(0);
+        let value_hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        return vec![XattrEntry {
+            name: "security.selinux".to_string(),
+            value_hex,
+            raw_value: raw,
+        }];
+    }
     Vec::new()
+}
+
+/// Rewrites `<partition>/` -> `system/<partition>/` in `*_fs_config` and `/<partition>/` -> `/system/<partition>/`
+/// in `*_file_contexts` when merging partitions into system (matching RomTools `patch_merge_fsconf_contexts`).
+pub fn run_patch_contexts(dir: &Path, partition: &str) -> Result<usize> {
+    let mut updated = 0usize;
+    let config_dir = if dir.join("config").is_dir() {
+        dir.join("config")
+    } else {
+        dir.to_path_buf()
+    };
+    let part_slash = format!("{partition}/");
+    let sys_part_slash = format!("system/{partition}/");
+    let slash_part_slash = format!("/{partition}/");
+    let slash_sys_part_slash = format!("/system/{partition}/");
+
+    for entry in fs::read_dir(&config_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with("_fs_config") || name == "fs_config" {
+            let text = fs::read_to_string(&path)?;
+            let replaced = text.replace(&part_slash, &sys_part_slash);
+            if replaced != text {
+                fs::write(&path, replaced)?;
+                updated += 1;
+            }
+        } else if name.ends_with("_file_contexts") || name == "file_contexts" {
+            let text = fs::read_to_string(&path)?;
+            let replaced = text.replace(&slash_part_slash, &slash_sys_part_slash);
+            if replaced != text {
+                fs::write(&path, replaced)?;
+                updated += 1;
+            }
+        }
+    }
+    info!(dir = %config_dir.display(), partition, updated, "patch_contexts.complete");
+    Ok(updated)
 }
 
 fn apply_xattr_overrides(xattrs: &mut Vec<XattrEntry>, ov: &AttrOverride) {

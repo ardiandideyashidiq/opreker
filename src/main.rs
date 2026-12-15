@@ -347,9 +347,47 @@ enum Commands {
         /// Comma-separated relative paths to copy from base_dir to port_dir
         #[arg(long)]
         copy: Option<String>,
-        /// Skip syncing density/model/timezone/locale in build.prop
+        /// Sync density/model/timezone/locale in build.prop (omit to sync)
         #[arg(long, default_value_t = false)]
         no_props: bool,
+    },
+    /// Convert Android sparse image to raw image (pure Rust simg2img)
+    Simg2Img {
+        /// Input sparse .img path
+        input: PathBuf,
+        /// Output raw .img path
+        out: PathBuf,
+    },
+    /// Convert raw image to Android sparse image (pure Rust img2simg)
+    Img2Simg {
+        /// Input raw .img path
+        input: PathBuf,
+        /// Output sparse .img path
+        out: PathBuf,
+        /// Sparse block size in bytes (default 4096)
+        #[arg(long, default_value_t = 4096)]
+        block_size: u32,
+    },
+    /// Split a raw or sparse image into *_sparsechunk.N files
+    SplitSparse {
+        /// Input raw or sparse .img path
+        input: PathBuf,
+        /// Output directory for sparsechunk files
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Max decoded chunk size in MiB per sparsechunk (default 512)
+        #[arg(long, default_value_t = 512)]
+        chunk_mb: u64,
+        /// Output filename prefix (defaults to input stem)
+        #[arg(long)]
+        prefix: Option<String>,
+    },
+    /// Rewrite fs_config and file_contexts prefixes when merging a partition into /system/<part>
+    PatchContexts {
+        /// Unpacked directory or config directory
+        dir: PathBuf,
+        /// Partition name (e.g. vendor, product, system_ext)
+        partition: String,
     },
 }
 
@@ -553,6 +591,30 @@ fn main() -> Result<()> {
                 port::port_system_dir(bd, pd, &extra, !no_props)?;
             }
             Ok(())
+        }
+        Commands::Simg2Img { input, out } => sparse::run_simg2img(&input, &out).map(|_| ()),
+        Commands::Img2Simg {
+            input,
+            out,
+            block_size,
+        } => sparse::run_img2simg(&input, &out, block_size).map(|_| ()),
+        Commands::SplitSparse {
+            input,
+            out,
+            chunk_mb,
+            prefix,
+        } => {
+            let out_dir = out.unwrap_or_else(|| {
+                input
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf()
+            });
+            sparse::run_split_sparse(&input, &out_dir, chunk_mb * 1024 * 1024, prefix.as_deref())
+                .map(|_| ())
+        }
+        Commands::PatchContexts { dir, partition } => {
+            repack::run_patch_contexts(&dir, &partition).map(|_| ())
         }
     }
 }

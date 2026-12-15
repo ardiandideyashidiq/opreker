@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use memmap2::{Advice, Mmap, MmapOptions};
 use std::borrow::Cow;
 use std::fs::File;
+use std::path::Path;
 
 const SPARSE_HEADER_MAGIC: u32 = 0xED26_FF3A;
 const SPARSE_HEADER_SIZE: usize = 28;
@@ -50,8 +51,7 @@ impl ImageSource {
     /// in memory without writing an intermediate raw file.
     pub fn open(file: &File) -> Result<Self> {
         // SAFETY: The input image is opened read-only and not mutated during unpack.
-        let mmap = unsafe { MmapOptions::new().map(file) }
-            .context("failed to mmap input image")?;
+        let mmap = unsafe { MmapOptions::new().map(file) }.context("failed to mmap input image")?;
         let _ = mmap.advise(Advice::WillNeed);
 
         if mmap.len() >= SPARSE_HEADER_SIZE && read_u32_le(&mmap, 0) == SPARSE_HEADER_MAGIC {
@@ -431,7 +431,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        path.push(format!("opreker_sparse_test_{nanos}_{}.bin", std::process::id()));
+        path.push(format!(
+            "opreker_sparse_test_{nanos}_{}.bin",
+            std::process::id()
+        ));
         {
             let mut f = File::create(&path).unwrap();
             f.write_all(bytes).unwrap();
@@ -493,4 +496,235 @@ mod tests {
         drop(file);
         let _ = std::fs::remove_file(path);
     }
+
+    #[test]
+    fn img2simg_simg2img_and_split_sparse_roundtrip() {
+        let work = std::env::temp_dir().join(format!("opreker_sparse_rt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+
+        let mut raw = vec![0u8; 4096 * 6];
+        raw[0..4096].fill(0x11);
+        raw[4096..8192].fill(0x22);
+        // 8192..16384 zeros (DONT_CARE)
+        for (i, b) in raw[16384..24576].iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let raw_path = work.join("raw.img");
+        std::fs::write(&raw_path, &raw).unwrap();
+
+        let sparse_path = work.join("out.simg");
+        run_img2simg(&raw_path, &sparse_path, 4096).unwrap();
+
+        let restored_path = work.join("restored.img");
+        run_simg2img(&sparse_path, &restored_path).unwrap();
+        assert_eq!(std::fs::read(&restored_path).unwrap(), raw);
+
+        let chunks_dir = work.join("chunks");
+        let chunks = run_split_sparse(&raw_path, &chunks_dir, 10000, Some("super")).unwrap();
+        assert!(chunks.len() >= 2);
+        let mut combined = Vec::new();
+        for c in &chunks {
+            let cf = File::open(c).unwrap();
+            let cs = ImageSource::open(&cf).unwrap();
+            assert!(cs.is_sparse());
+            let mut part = vec![0u8; cs.len() as usize];
+            cs.read_at(0, &mut part).unwrap();
+            combined.extend_from_slice(&part);
+        }
+        assert_eq!(combined, raw);
+
+        let _ = std::fs::remove_dir_all(&work);
+    }
+}
+
+/// Converts a sparse (or raw) image into a raw image in pure Rust (`simg2img`).
+pub fn run_simg2img(input: &Path, out_path: &Path) -> Result<u64> {
+    use std::io::{BufWriter, Write};
+
+    let file = File::open(input).with_context(|| format!("failed to open {}", input.display()))?;
+    let src = ImageSource::open(&file)?;
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, File::create(out_path)?);
+    let total = src.len();
+    const ZEROS: [u8; 65536] = [0u8; 65536];
+
+    src.visit_range(0, total, |chunk| match chunk {
+        ImageChunk::Raw(bytes) => Ok(writer.write_all(bytes)?),
+        ImageChunk::Fill {
+            val,
+            phase,
+            mut len,
+        } => {
+            let le = val.to_le_bytes();
+            let mut pat = [0u8; 4096];
+            for (i, b) in pat.iter_mut().enumerate() {
+                *b = le[(phase + i) % 4];
+            }
+            while len > 0 {
+                let n = (len as usize).min(pat.len());
+                writer.write_all(&pat[..n])?;
+                len -= n as u64;
+            }
+            Ok(())
+        }
+        ImageChunk::Zero(mut len) => {
+            while len > 0 {
+                let n = (len as usize).min(ZEROS.len());
+                writer.write_all(&ZEROS[..n])?;
+                len -= n as u64;
+            }
+            Ok(())
+        }
+    })?;
+    writer.flush()?;
+    Ok(total)
+}
+
+enum SparseOp {
+    Raw(Vec<u8>),
+    Fill(u32, u32),
+    DontCare(u32),
+}
+
+fn encode_sparse_slice(
+    src: &ImageSource,
+    start_block: u64,
+    num_blocks: u64,
+    block_size: u32,
+) -> Result<Vec<u8>> {
+    let bsz = block_size as usize;
+    let mut ops: Vec<SparseOp> = Vec::new();
+    let mut blk_buf = vec![0u8; bsz];
+
+    for b in 0..num_blocks {
+        let off = (start_block + b) * block_size as u64;
+        let avail = (src.len().saturating_sub(off) as usize).min(bsz);
+        blk_buf.fill(0);
+        if avail > 0 {
+            src.read_at(off, &mut blk_buf[..avail])?;
+        }
+        if blk_buf.iter().all(|&x| x == 0) {
+            if let Some(SparseOp::DontCare(cnt)) = ops.last_mut() {
+                *cnt += 1;
+            } else {
+                ops.push(SparseOp::DontCare(1));
+            }
+        } else {
+            let first4 = u32::from_le_bytes(blk_buf[0..4].try_into().unwrap());
+            let is_fill = blk_buf.chunks_exact(4).all(|c| c == &blk_buf[0..4]);
+            if is_fill {
+                if let Some(SparseOp::Fill(v, cnt)) = ops.last_mut()
+                    && *v == first4
+                {
+                    *cnt += 1;
+                    continue;
+                }
+                ops.push(SparseOp::Fill(first4, 1));
+            } else if let Some(SparseOp::Raw(buf)) = ops.last_mut() {
+                buf.extend_from_slice(&blk_buf);
+            } else {
+                ops.push(SparseOp::Raw(blk_buf.clone()));
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(SPARSE_HEADER_SIZE + ops.len() * CHUNK_HEADER_SIZE);
+    out.extend_from_slice(&SPARSE_HEADER_MAGIC.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(SPARSE_HEADER_SIZE as u16).to_le_bytes());
+    out.extend_from_slice(&(CHUNK_HEADER_SIZE as u16).to_le_bytes());
+    out.extend_from_slice(&block_size.to_le_bytes());
+    out.extend_from_slice(&(num_blocks as u32).to_le_bytes());
+    out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    for op in &ops {
+        match op {
+            SparseOp::Raw(data) => {
+                let blocks = (data.len() / bsz) as u32;
+                let total_sz = (CHUNK_HEADER_SIZE + data.len()) as u32;
+                out.extend_from_slice(&CHUNK_TYPE_RAW.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&blocks.to_le_bytes());
+                out.extend_from_slice(&total_sz.to_le_bytes());
+                out.extend_from_slice(data);
+            }
+            SparseOp::Fill(val, blocks) => {
+                let total_sz = (CHUNK_HEADER_SIZE + 4) as u32;
+                out.extend_from_slice(&CHUNK_TYPE_FILL.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&blocks.to_le_bytes());
+                out.extend_from_slice(&total_sz.to_le_bytes());
+                out.extend_from_slice(&val.to_le_bytes());
+            }
+            SparseOp::DontCare(blocks) => {
+                out.extend_from_slice(&CHUNK_TYPE_DONT_CARE.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&blocks.to_le_bytes());
+                out.extend_from_slice(&(CHUNK_HEADER_SIZE as u32).to_le_bytes());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Converts a raw image into a single Android sparse image in pure Rust (`img2simg`).
+pub fn run_img2simg(input: &Path, out_path: &Path, block_size: u32) -> Result<u64> {
+    let bsz = block_size.max(4096);
+    let file = File::open(input).with_context(|| format!("failed to open {}", input.display()))?;
+    let src = ImageSource::open(&file)?;
+    let total_blocks = src.len().div_ceil(bsz as u64);
+    let sparse = encode_sparse_slice(&src, 0, total_blocks, bsz)?;
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(out_path, &sparse)?;
+    Ok(sparse.len() as u64)
+}
+
+/// Splits a raw/sparse image into `<prefix>.sparsechunk.0`, `<prefix>.sparsechunk.1`, ...
+/// each bounded by `max_chunk_bytes` (rounded down to 4096-byte blocks).
+pub fn run_split_sparse(
+    input: &Path,
+    out_dir: &Path,
+    max_chunk_bytes: u64,
+    prefix_opt: Option<&str>,
+) -> Result<Vec<std::path::PathBuf>> {
+    let bsz = 4096u32;
+    let file = File::open(input).with_context(|| format!("failed to open {}", input.display()))?;
+    let src = ImageSource::open(&file)?;
+    let total_blocks = src.len().div_ceil(bsz as u64);
+    let blocks_per_chunk = (max_chunk_bytes / bsz as u64).max(1);
+    let prefix = prefix_opt
+        .map(ToString::to_string)
+        .or_else(|| {
+            input
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| "super".to_string());
+
+    std::fs::create_dir_all(out_dir)?;
+    let mut out_files = Vec::new();
+    let mut start = 0u64;
+    let mut idx = 0usize;
+    while start < total_blocks {
+        let count = (total_blocks - start).min(blocks_per_chunk);
+        let bytes = encode_sparse_slice(&src, start, count, bsz)?;
+        let chunk_path = out_dir.join(format!("{prefix}_sparsechunk.{idx}"));
+        std::fs::write(&chunk_path, bytes)?;
+        out_files.push(chunk_path);
+        start += count;
+        idx += 1;
+    }
+    Ok(out_files)
 }
