@@ -13,6 +13,7 @@ mod overlay;
 mod payload;
 mod ramdisk;
 mod repack;
+mod romfs;
 mod sparse;
 mod unzip;
 
@@ -312,6 +313,8 @@ fn run_unpack(
         crate::dtbo::unpack_dtbo(image_path, &src, &out_dir)?;
     } else if kind == ImageKind::Logo {
         crate::logo::unpack_logo(image_path, &src, &out_dir)?;
+    } else if kind == ImageKind::Romfs {
+        crate::romfs::unpack_romfs(image_path, &src, &out_dir)?;
     } else if let Ok(lp_meta) = parse_lp_metadata(&src) {
         unpack_super(image_path, &out_dir, &config_dir, &src, &lp_meta)?;
     } else {

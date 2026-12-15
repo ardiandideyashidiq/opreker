@@ -12,6 +12,7 @@ pub const EXT4_MAGIC_OFFSET: u64 = 1024 + 0x38;
 pub const EXT4_SUPER_MAGIC: u16 = 0xEF53;
 pub const DTBO_MAGIC: u32 = 0xD7B7_AB1E;
 pub const MTK_PART_MAGIC: u32 = 0x5888_1688;
+pub const ROMFS_MAGIC: &[u8; 8] = b"-rom1fs-";
 pub const ZIP_MAGIC: &[u8; 4] = b"PK\x03\x04";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -25,6 +26,7 @@ pub enum ImageKind {
     VendorBoot,
     Dtbo,
     Logo,
+    Romfs,
     Payload,
     Zip,
     Raw,
@@ -41,6 +43,7 @@ impl ImageKind {
             Self::VendorBoot => "vendor_boot",
             Self::Dtbo => "dtbo",
             Self::Logo => "logo",
+            Self::Romfs => "romfs",
             Self::Payload => "payload",
             Self::Zip => "zip",
             Self::Raw => "raw",
@@ -91,6 +94,9 @@ pub fn detect_kind(src: &ImageSource) -> Result<ImageKind> {
     }
     if magic_starts_with(&head, VENDOR_BOOT_MAGIC) {
         return Ok(ImageKind::VendorBoot);
+    }
+    if magic_starts_with(&head, ROMFS_MAGIC) {
+        return Ok(ImageKind::Romfs);
     }
     if magic_starts_with(&head, ZIP_MAGIC) {
         return Ok(ImageKind::Zip);

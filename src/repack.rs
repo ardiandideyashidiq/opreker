@@ -114,6 +114,22 @@ pub fn run_repack(
         };
         return crate::logo::repack_logo(unpacked_dir, &out_path_buf);
     }
+    if config_dir.join("romfs.json").is_file() {
+        let out_path_buf = match out_opt {
+            Some(p) => p.to_path_buf(),
+            None => unpacked_dir
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(format!(
+                    "{}-repacked.img",
+                    unpacked_dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("romfs")
+                )),
+        };
+        return crate::romfs::repack_romfs(unpacked_dir, &out_path_buf);
+    }
 
     if !layout_path.exists() && !baseline_path.exists() {
         let state_dir = state_dir_for_mount(unpacked_dir);
