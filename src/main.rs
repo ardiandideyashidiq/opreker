@@ -14,6 +14,7 @@ mod overlay;
 mod payload;
 mod ramdisk;
 mod repack;
+mod rockchip;
 mod romfs;
 mod sparse;
 mod unzip;
@@ -316,6 +317,8 @@ fn run_unpack(
         crate::logo::unpack_logo(image_path, &src, &out_dir)?;
     } else if kind == ImageKind::Amlogic {
         crate::amlogic::unpack_amlogic(image_path, &src, &out_dir)?;
+    } else if kind == ImageKind::Rockchip {
+        crate::rockchip::unpack_rockchip(image_path, &src, &out_dir)?;
     } else if kind == ImageKind::Romfs {
         crate::romfs::unpack_romfs(image_path, &src, &out_dir)?;
     } else if let Ok(lp_meta) = parse_lp_metadata(&src) {

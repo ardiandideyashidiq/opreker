@@ -30,6 +30,7 @@ pub fn run_inspect(image: &Path, json: bool) -> Result<()> {
         ImageKind::Ext4 => Some(crate::ext4::inspect_ext4(&src)?),
         ImageKind::Logo => Some(crate::logo::inspect_logo(&src)?),
         ImageKind::Amlogic => Some(crate::amlogic::inspect_amlogic(&src)?),
+        ImageKind::Rockchip => Some(crate::rockchip::inspect_rockchip(&src)?),
         ImageKind::Romfs => Some(crate::romfs::inspect_romfs(&src)?),
         _ => None,
     };

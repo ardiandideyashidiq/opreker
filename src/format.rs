@@ -13,6 +13,7 @@ pub const EXT4_SUPER_MAGIC: u16 = 0xEF53;
 pub const DTBO_MAGIC: u32 = 0xD7B7_AB1E;
 pub const MTK_PART_MAGIC: u32 = 0x5888_1688;
 pub const AML_RES_MAGIC: &[u8; 8] = b"AML_RES!";
+pub const RSCE_MAGIC: &[u8; 4] = b"RSCE";
 pub const ROMFS_MAGIC: &[u8; 8] = b"-rom1fs-";
 pub const ZIP_MAGIC: &[u8; 4] = b"PK\x03\x04";
 
@@ -28,6 +29,7 @@ pub enum ImageKind {
     Dtbo,
     Logo,
     Amlogic,
+    Rockchip,
     Romfs,
     Payload,
     Zip,
@@ -46,6 +48,7 @@ impl ImageKind {
             Self::Dtbo => "dtbo",
             Self::Logo => "logo",
             Self::Amlogic => "amlogic",
+            Self::Rockchip => "rockchip",
             Self::Romfs => "romfs",
             Self::Payload => "payload",
             Self::Zip => "zip",
@@ -100,6 +103,9 @@ pub fn detect_kind(src: &ImageSource) -> Result<ImageKind> {
     }
     if magic_starts_with(&head, ROMFS_MAGIC) {
         return Ok(ImageKind::Romfs);
+    }
+    if magic_starts_with(&head, RSCE_MAGIC) {
+        return Ok(ImageKind::Rockchip);
     }
     if magic_starts_with(&head, ZIP_MAGIC) {
         return Ok(ImageKind::Zip);
