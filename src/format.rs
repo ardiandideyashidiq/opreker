@@ -41,6 +41,8 @@ pub enum ImageKind {
     Tar,
     TarGz,
     Pac,
+    Kdz,
+    Dz,
     Raw,
 }
 
@@ -64,6 +66,8 @@ impl ImageKind {
             Self::Tar => "tar",
             Self::TarGz => "tar_gz",
             Self::Pac => "pac",
+            Self::Kdz => "kdz",
+            Self::Dz => "dz",
             Self::Raw => "raw",
         }
     }
@@ -118,6 +122,12 @@ pub fn detect_kind(src: &ImageSource) -> Result<ImageKind> {
     }
     if magic_starts_with(&head, RSCE_MAGIC) {
         return Ok(ImageKind::Rockchip);
+    }
+    if crate::kdz::is_kdz_magic(&head).is_some() {
+        return Ok(ImageKind::Kdz);
+    }
+    if magic_starts_with(&head, crate::kdz::DZ_MAGIC) {
+        return Ok(ImageKind::Dz);
     }
     if magic_starts_with(&head, ZIP_MAGIC) {
         return Ok(ImageKind::Zip);

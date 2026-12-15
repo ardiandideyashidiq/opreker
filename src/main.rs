@@ -9,6 +9,7 @@ mod ext4;
 mod f2fs;
 mod format;
 mod inspect;
+mod kdz;
 mod logo;
 mod lp;
 mod mount;
@@ -333,6 +334,10 @@ fn run_unpack(
         crate::archive::unpack_tar(image_path, &out_dir, true)?;
     } else if kind == ImageKind::Pac {
         crate::pac::unpack_pac(image_path, &src, &out_dir)?;
+    } else if kind == ImageKind::Kdz {
+        crate::kdz::unpack_kdz(image_path, &src, &out_dir)?;
+    } else if kind == ImageKind::Dz {
+        crate::kdz::unpack_dz(image_path, &src, &out_dir)?;
     } else if let Ok(lp_meta) = parse_lp_metadata(&src) {
         unpack_super(image_path, &out_dir, &config_dir, &src, &lp_meta)?;
     } else {

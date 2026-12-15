@@ -33,6 +33,8 @@ pub fn run_inspect(image: &Path, json: bool) -> Result<()> {
         ImageKind::Tar => Some(crate::archive::inspect_tar(image, false)?),
         ImageKind::TarGz => Some(crate::archive::inspect_tar(image, true)?),
         ImageKind::Pac => Some(crate::pac::inspect_pac(&src)?),
+        ImageKind::Kdz => Some(crate::kdz::inspect_kdz(&src)?),
+        ImageKind::Dz => Some(crate::kdz::inspect_dz(&src)?),
         ImageKind::Logo => Some(crate::logo::inspect_logo(&src)?),
         ImageKind::Amlogic => Some(crate::amlogic::inspect_amlogic(&src)?),
         ImageKind::Rockchip => Some(crate::rockchip::inspect_rockchip(&src)?),
