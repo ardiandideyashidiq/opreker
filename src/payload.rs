@@ -17,7 +17,8 @@ mod proto {
 }
 
 use proto::{
-    DeltaArchiveManifest, Extent, InstallOperation, PartitionUpdate, install_operation::Type,
+    DeltaArchiveManifest, Extent, InstallOperation, PartitionInfo, PartitionUpdate,
+    install_operation::Type,
 };
 
 const PAYLOAD_MAGIC: &[u8; 4] = b"CrAU";
@@ -644,6 +645,139 @@ pub fn run_unpack_payload(
     extract_payload_to_dir(image_path, src, out_dir, selected_partitions, verify, jobs)
 }
 
+/// Packs all `*.img` files in `images_dir` into a ChromeOS/Android `CrAU` v2 `payload.bin`.
+pub fn run_pack_payload(images_dir: &Path, out_path: &Path, use_zstd: bool) -> Result<()> {
+    use std::io::{BufWriter, Write};
+
+    let mut img_files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(images_dir)
+        .with_context(|| format!("failed to read {}", images_dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) == Some("img")
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        {
+            img_files.push((stem.to_string(), path));
+        }
+    }
+    if img_files.is_empty() {
+        bail!("no *.img files found in {}", images_dir.display());
+    }
+    img_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    const CHUNK_BLOCKS: u64 = 512;
+    let mut data_blobs: Vec<Vec<u8>> = Vec::new();
+    let mut data_offset = 0u64;
+    let mut partitions: Vec<PartitionUpdate> = Vec::with_capacity(img_files.len());
+
+    for (name, path) in &img_files {
+        let raw = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+        let orig_len = raw.len() as u64;
+        let total_blocks = orig_len.div_ceil(BLOCK_SIZE_DEFAULT);
+        let mut part_hasher = Sha256::new();
+        part_hasher.update(&raw);
+        let padded_rem = (total_blocks * BLOCK_SIZE_DEFAULT - orig_len) as usize;
+        if padded_rem > 0 {
+            part_hasher.update(vec![0u8; padded_rem]);
+        }
+        let part_hash = part_hasher.finalize().to_vec();
+
+        let mut ops = Vec::new();
+        let mut blk = 0u64;
+        while blk < total_blocks {
+            let num_blocks = (total_blocks - blk).min(CHUNK_BLOCKS);
+            let byte_start = (blk * BLOCK_SIZE_DEFAULT) as usize;
+            let byte_end = ((blk + num_blocks) * BLOCK_SIZE_DEFAULT) as usize;
+            let mut slice = Vec::with_capacity(byte_end - byte_start);
+            if byte_end <= raw.len() {
+                slice.extend_from_slice(&raw[byte_start..byte_end]);
+            } else {
+                slice.extend_from_slice(&raw[byte_start..]);
+                slice.resize(byte_end - byte_start, 0);
+            }
+
+            if slice.iter().all(|&b| b == 0) {
+                ops.push(InstallOperation {
+                    r#type: Type::Zero as i32,
+                    dst_extents: vec![Extent {
+                        start_block: Some(blk),
+                        num_blocks: Some(num_blocks),
+                    }],
+                    ..Default::default()
+                });
+            } else {
+                let (op_type, payload_chunk) = if use_zstd {
+                    (Type::Zstd as i32, zstd::stream::encode_all(&slice[..], 3)?)
+                } else {
+                    (Type::Replace as i32, slice)
+                };
+                let op_hash = Sha256::digest(&payload_chunk).to_vec();
+                let op_len = payload_chunk.len() as u64;
+                ops.push(InstallOperation {
+                    r#type: op_type,
+                    data_offset: Some(data_offset),
+                    data_length: Some(op_len),
+                    dst_extents: vec![Extent {
+                        start_block: Some(blk),
+                        num_blocks: Some(num_blocks),
+                    }],
+                    data_sha256_hash: Some(op_hash),
+                    ..Default::default()
+                });
+                data_offset += op_len;
+                data_blobs.push(payload_chunk);
+            }
+            blk += num_blocks;
+        }
+
+        partitions.push(PartitionUpdate {
+            partition_name: name.clone(),
+            new_partition_info: Some(PartitionInfo {
+                size: Some(total_blocks * BLOCK_SIZE_DEFAULT),
+                hash: Some(part_hash),
+            }),
+            operations: ops,
+            ..Default::default()
+        });
+    }
+
+    let manifest = DeltaArchiveManifest {
+        block_size: Some(BLOCK_SIZE_DEFAULT as u32),
+        minor_version: Some(0),
+        partitions,
+        ..Default::default()
+    };
+    let mut manifest_bytes = Vec::new();
+    manifest.encode(&mut manifest_bytes)?;
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut w = BufWriter::new(File::create(out_path)?);
+    w.write_all(PAYLOAD_MAGIC)?;
+    w.write_all(&2u64.to_be_bytes())?;
+    w.write_all(&(manifest_bytes.len() as u64).to_be_bytes())?;
+    w.write_all(&0u32.to_be_bytes())?;
+    w.write_all(&manifest_bytes)?;
+    for blob in &data_blobs {
+        w.write_all(blob)?;
+    }
+    w.flush()?;
+    info!(
+        partitions = img_files.len(),
+        zstd = use_zstd,
+        out = %out_path.display(),
+        "payload.pack.complete"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,6 +851,29 @@ mod tests {
         assert_eq!(extracted.len(), 4096);
         assert!(extracted[data.len()..].iter().all(|&b| b == 0));
         assert!(out.join("config/payload.json").is_file());
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn pack_payload_and_unpack_roundtrip() {
+        let work = std::env::temp_dir().join(format!("opreker_ppack_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        let in_dir = work.join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+
+        let mut boot = vec![0x5Au8; 8192];
+        boot[4096..8192].fill(0);
+        fs::write(in_dir.join("boot.img"), &boot).unwrap();
+
+        let payload = work.join("payload.bin");
+        run_pack_payload(&in_dir, &payload, true).unwrap();
+
+        let f = File::open(&payload).unwrap();
+        let src = ImageSource::open(&f).unwrap();
+        let out = work.join("out");
+        extract_payload_to_dir(&payload, &src, &out, None, true, Some(1)).unwrap();
+        assert_eq!(fs::read(out.join("boot.img")).unwrap(), boot);
+
         let _ = fs::remove_dir_all(&work);
     }
 }

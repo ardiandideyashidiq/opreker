@@ -1,7 +1,9 @@
 use crate::sparse::{ImageSource, read_u32_le, read_u64_le};
 use anyhow::{Context, Result, bail};
+use flate2::Compression;
 use flate2::read::ZlibDecoder;
-use serde::Serialize;
+use flate2::write::ZlibEncoder;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -14,20 +16,20 @@ pub const KDZ_MAGIC_V2: &[u8; 8] = b"\x28\x05\x00\x00\x24\x38\x22\x25";
 pub const DZ_MAGIC: &[u8; 4] = b"\x32\x96\x18\x74";
 const DZ_CHUNK_MAGIC: &[u8; 4] = b"\x30\x12\x95\x78";
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KdzEntryInfo {
     pub name: String,
     pub length: u64,
     pub offset: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KdzMetadata {
     pub version: u8,
     pub entries: Vec<KdzEntryInfo>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DzChunkInfo {
     pub slice_name: String,
     pub chunk_name: String,
@@ -37,7 +39,7 @@ pub struct DzChunkInfo {
     pub payload_offset: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DzMetadata {
     pub device: String,
     pub version: String,
@@ -245,6 +247,110 @@ pub fn unpack_dz(image_path: &Path, src: &ImageSource, out_dir: &Path) -> Result
     Ok(())
 }
 
+pub fn repack_kdz(unpacked_dir: &Path, out_path: &Path) -> Result<()> {
+    let meta: KdzMetadata =
+        serde_json::from_slice(&fs::read(unpacked_dir.join("config").join("kdz.json"))?)?;
+    let magic = match meta.version {
+        0 => KDZ_MAGIC_V0,
+        1 => KDZ_MAGIC_V1,
+        2 => KDZ_MAGIC_V2,
+        other => bail!("unsupported KDZ version {other}"),
+    };
+    let mut payloads = Vec::with_capacity(meta.entries.len());
+    for entry in &meta.entries {
+        let safe_name = entry.name.replace(['/', '\\'], "_");
+        payloads.push(
+            fs::read(unpacked_dir.join(&safe_name))
+                .with_context(|| format!("missing KDZ entry {safe_name}"))?,
+        );
+    }
+    let header_len = 8 + meta.entries.len() * 272 + 1;
+    let mut cur_off = header_len as u64;
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut w = BufWriter::new(File::create(out_path)?);
+    w.write_all(magic)?;
+    for (entry, data) in meta.entries.iter().zip(payloads.iter()) {
+        let mut hdr = [0u8; 272];
+        let nb = entry.name.as_bytes();
+        let nlen = nb.len().min(256);
+        hdr[..nlen].copy_from_slice(&nb[..nlen]);
+        hdr[256..264].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        hdr[264..272].copy_from_slice(&cur_off.to_le_bytes());
+        w.write_all(&hdr)?;
+        cur_off += data.len() as u64;
+    }
+    w.write_all(&[0u8])?;
+    for data in &payloads {
+        w.write_all(data)?;
+    }
+    w.flush()?;
+    info!(out = %out_path.display(), entries = meta.entries.len(), "kdz.repacked");
+    Ok(())
+}
+
+pub fn repack_dz(unpacked_dir: &Path, out_path: &Path) -> Result<()> {
+    let meta: DzMetadata =
+        serde_json::from_slice(&fs::read(unpacked_dir.join("config").join("dz.json"))?)?;
+    let mut slice_data: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut slice_pos: HashMap<String, usize> = HashMap::new();
+    for ch in &meta.chunks {
+        let safe_slice = ch.slice_name.replace(['/', '\\'], "_");
+        if !slice_data.contains_key(&safe_slice) {
+            let bytes = fs::read(unpacked_dir.join(format!("{safe_slice}.img")))
+                .with_context(|| format!("missing DZ slice {safe_slice}.img"))?;
+            slice_data.insert(safe_slice.clone(), bytes);
+            slice_pos.insert(safe_slice.clone(), 0);
+        }
+    }
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut w = BufWriter::new(File::create(out_path)?);
+    let mut hdr = [0u8; 512];
+    hdr[0..4].copy_from_slice(DZ_MAGIC);
+    let dev_b = meta.device.as_bytes();
+    hdr[16..16 + dev_b.len().min(32)].copy_from_slice(&dev_b[..dev_b.len().min(32)]);
+    let ver_b = meta.version.as_bytes();
+    hdr[48..48 + ver_b.len().min(144)].copy_from_slice(&ver_b[..ver_b.len().min(144)]);
+    hdr[192..196].copy_from_slice(&(meta.chunks.len() as u32).to_le_bytes());
+    w.write_all(&hdr)?;
+
+    for ch in &meta.chunks {
+        let safe_slice = ch.slice_name.replace(['/', '\\'], "_");
+        let full = &slice_data[&safe_slice];
+        let pos = slice_pos.get_mut(&safe_slice).unwrap();
+        let end = (*pos + ch.target_size as usize).min(full.len());
+        let raw_chunk = &full[*pos..end];
+        *pos = end;
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(raw_chunk)?;
+        let comp = enc.finish()?;
+
+        let mut chdr = [0u8; 512];
+        chdr[0..4].copy_from_slice(DZ_CHUNK_MAGIC);
+        let sb = ch.slice_name.as_bytes();
+        chdr[4..4 + sb.len().min(32)].copy_from_slice(&sb[..sb.len().min(32)]);
+        let cb = ch.chunk_name.as_bytes();
+        chdr[36..36 + cb.len().min(64)].copy_from_slice(&cb[..cb.len().min(64)]);
+        chdr[100..104].copy_from_slice(&(raw_chunk.len() as u32).to_le_bytes());
+        chdr[104..108].copy_from_slice(&(comp.len() as u32).to_le_bytes());
+        chdr[124..128].copy_from_slice(&ch.target_addr.to_le_bytes());
+        w.write_all(&chdr)?;
+        w.write_all(&comp)?;
+    }
+    w.flush()?;
+    info!(out = %out_path.display(), chunks = meta.chunks.len(), "dz.repacked");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +417,14 @@ mod tests {
         let out_kdz = work.join("out_kdz");
         unpack_kdz(&kdz_path, &s_kdz, &out_kdz).unwrap();
         assert_eq!(fs::read(out_kdz.join("test.dz")).unwrap(), dz);
+
+        let repacked_dz = work.join("repacked.dz");
+        repack_dz(&out_dz, &repacked_dz).unwrap();
+        assert!(repacked_dz.is_file());
+
+        let repacked_kdz = work.join("repacked.kdz");
+        repack_kdz(&out_kdz, &repacked_kdz).unwrap();
+        assert_eq!(fs::read(&repacked_kdz).unwrap(), kdz);
 
         let _ = fs::remove_dir_all(&work);
     }

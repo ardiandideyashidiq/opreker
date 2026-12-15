@@ -309,6 +309,17 @@ enum Commands {
         #[arg(long, default_value_t = 6)]
         quality: u32,
     },
+    /// Pack a directory of *.img files into a CrAU v2 OTA payload.bin
+    PackPayload {
+        /// Directory containing *.img partition images
+        dir: PathBuf,
+        /// Output payload.bin path (defaults to <dir>/payload.bin)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Store uncompressed Replace operations instead of Zstd
+        #[arg(long, default_value_t = false)]
+        no_compress: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -472,6 +483,14 @@ fn main() -> Result<()> {
             br,
             quality,
         } => sdat::run_img2sdat(&image, out.as_deref(), prefix.as_deref(), br, quality).map(|_| ()),
+        Commands::PackPayload {
+            dir,
+            out,
+            no_compress,
+        } => {
+            let out_path = out.unwrap_or_else(|| dir.join("payload.bin"));
+            payload::run_pack_payload(&dir, &out_path, !no_compress)
+        }
     }
 }
 
