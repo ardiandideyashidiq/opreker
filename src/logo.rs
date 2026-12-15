@@ -5,6 +5,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -158,31 +159,39 @@ fn parse_chunk_payload(
     for i in 0..count as usize {
         offsets.push(read_u32_le(payload, 8 + i * 4));
     }
-    let mut raws = Vec::with_capacity(count as usize);
-    let mut metas = Vec::with_capacity(count as usize);
-    for i in 0..count as usize {
-        let start = offsets[i] as usize;
-        let end = if i + 1 < count as usize {
-            offsets[i + 1] as usize
-        } else {
-            total_size as usize
-        };
-        if start < map_end || end < start || end > total_size as usize {
-            bail!("invalid logo chunk {i} range {start}..{end}");
-        }
-        let blob = &payload[start..end];
-        let raw = decompress_zlib(blob)
-            .with_context(|| format!("failed to decompress logo chunk {i}"))?;
-        metas.push(LogoChunkMeta {
-            index: chunk_start_index + i as u32,
-            file: format!("logo/chunk_{:02}.bgra", chunk_start_index as usize + i),
-            offset: offsets[i],
-            compressed_size: blob.len() as u32,
-            uncompressed_size: raw.len() as u64,
-            width: None,
-            height: None,
-        });
+    let decoded: Vec<(Vec<u8>, LogoChunkMeta)> = (0..count as usize)
+        .into_par_iter()
+        .map(|i| {
+            let start = offsets[i] as usize;
+            let end = if i + 1 < count as usize {
+                offsets[i + 1] as usize
+            } else {
+                total_size as usize
+            };
+            if start < map_end || end < start || end > total_size as usize {
+                bail!("invalid logo chunk {i} range {start}..{end}");
+            }
+            let blob = &payload[start..end];
+            let raw = decompress_zlib(blob)
+                .with_context(|| format!("failed to decompress logo chunk {i}"))?;
+            let meta = LogoChunkMeta {
+                index: chunk_start_index + i as u32,
+                file: format!("logo/chunk_{:02}.bgra", chunk_start_index as usize + i),
+                offset: offsets[i],
+                compressed_size: blob.len() as u32,
+                uncompressed_size: raw.len() as u64,
+                width: None,
+                height: None,
+            };
+            Ok((raw, meta))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut raws = Vec::with_capacity(decoded.len());
+    let mut metas = Vec::with_capacity(decoded.len());
+    for (raw, meta) in decoded {
         raws.push(raw);
+        metas.push(meta);
     }
     Ok((count, total_size, raws, metas))
 }
@@ -675,23 +684,36 @@ pub fn unpack_logo(image_path: &Path, src: &ImageSource, out_dir: &Path) -> Resu
     fs::create_dir_all(&logo_dir)?;
 
     let dims = detect_logo_dimensions(&parsed.chunk_raws);
-    let mut file_hashes = HashMap::new();
-    for (i, raw) in parsed.chunk_raws.iter().enumerate() {
-        if let Some((w, h)) = dims[i] {
-            let png = encode_bgra_png(raw, w, h)?;
-            let rel = format!("logo/chunk_{:02}.png", parsed.meta.chunks[i].index);
+    let chunk_results: Vec<(String, String, Option<(u32, u32)>)> = parsed
+        .chunk_raws
+        .par_iter()
+        .enumerate()
+        .map(|(i, raw)| {
+            if let Some((w, h)) = dims[i] {
+                let png = encode_bgra_png(raw, w, h)?;
+                let rel = format!("logo/chunk_{:02}.png", parsed.meta.chunks[i].index);
+                let path = out_dir.join(&rel);
+                fs::write(&path, &png)?;
+                let hash = blake3_hex(&png);
+                Ok((rel, hash, Some((w, h))))
+            } else {
+                let rel = parsed.meta.chunks[i].file.clone();
+                let path = out_dir.join(&rel);
+                fs::write(&path, raw)?;
+                let hash = blake3_hex(raw);
+                Ok((rel, hash, None))
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut file_hashes = HashMap::with_capacity(chunk_results.len());
+    for (i, (rel, hash, dim)) in chunk_results.into_iter().enumerate() {
+        if let Some((w, h)) = dim {
             parsed.meta.chunks[i].file = rel.clone();
             parsed.meta.chunks[i].width = Some(w);
             parsed.meta.chunks[i].height = Some(h);
-            let path = out_dir.join(&rel);
-            fs::write(&path, &png)?;
-            file_hashes.insert(rel, blake3_hex(&png));
-        } else {
-            let rel = &parsed.meta.chunks[i].file;
-            let path = out_dir.join(rel);
-            fs::write(&path, raw)?;
-            file_hashes.insert(rel.clone(), blake3_hex(raw));
         }
+        file_hashes.insert(rel, hash);
     }
     if let Some(trailer_file) = &parsed.meta.trailer_file {
         let path = out_dir.join(trailer_file);
@@ -770,19 +792,22 @@ fn set_part_data_size(header_hex: &str, new_size: u32) -> Result<Vec<u8>> {
 }
 
 fn rebuild_logo(meta: &LogoMetadata, unpacked_dir: &Path) -> Result<Vec<u8>> {
-    let mut compressed_chunks = Vec::with_capacity(meta.chunks.len());
-    for chunk in &meta.chunks {
-        let raw_path = unpacked_dir.join(&chunk.file);
-        let file_bytes = fs::read(&raw_path)
-            .with_context(|| format!("failed to read logo chunk {}", raw_path.display()))?;
-        let raw = if file_bytes.starts_with(&PNG_SIG) {
-            decode_png_to_bgra(&file_bytes)
-                .with_context(|| format!("failed to decode PNG chunk {}", raw_path.display()))?
-        } else {
-            file_bytes
-        };
-        compressed_chunks.push(compress_zlib(&raw)?);
-    }
+    let compressed_chunks: Vec<Vec<u8>> = meta
+        .chunks
+        .par_iter()
+        .map(|chunk| {
+            let raw_path = unpacked_dir.join(&chunk.file);
+            let file_bytes = fs::read(&raw_path)
+                .with_context(|| format!("failed to read logo chunk {}", raw_path.display()))?;
+            let raw = if file_bytes.starts_with(&PNG_SIG) {
+                decode_png_to_bgra(&file_bytes)
+                    .with_context(|| format!("failed to decode PNG chunk {}", raw_path.display()))?
+            } else {
+                file_bytes
+            };
+            compress_zlib(&raw)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let payload = build_chunk_payload(&compressed_chunks)?;
     let trailer = if let Some(rel) = &meta.trailer_file {
         fs::read(unpacked_dir.join(rel))?
@@ -862,13 +887,10 @@ pub fn repack_logo(unpacked_dir: &Path, out_path: &Path) -> Result<()> {
             && fs::metadata(&baseline_img)?.len() == baseline.original_size
             && blake3_hex(&meta_bytes) == baseline.meta_sha256;
         if unchanged {
-            for (rel, expected) in &baseline.file_hashes {
+            unchanged = baseline.file_hashes.par_iter().all(|(rel, expected)| {
                 let path = unpacked_dir.join(rel);
-                if !path.is_file() || sha256_file(&path)? != *expected {
-                    unchanged = false;
-                    break;
-                }
-            }
+                path.is_file() && sha256_file(&path).is_ok_and(|h| h == *expected)
+            });
         }
         if unchanged {
             if let Some(parent) = out_path.parent()
