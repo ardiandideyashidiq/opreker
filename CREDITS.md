@@ -54,6 +54,10 @@ All implementations in `opreker` are written from scratch in pure Rust, referenc
 
 `opreker` directly depends on the following Rust crates (see [`Cargo.toml`](Cargo.toml)):
 
+### Agent-Native MCP Server
+- [rmcp](https://github.com/modelcontextprotocol/rust-sdk) (MIT) — official Rust SDK for the Model Context Protocol (`opreker mcp` stdio server).
+- `schemars`, `tokio` — JSON Schema generation for MCP tool parameters and async stdio transport runtime.
+
 ### Device & USB Transport
 - [nusb](https://github.com/kevinmehall/nusb) (MIT OR Apache-2.0) — pure-Rust USB bulk transport for `fastboot` and USB device enumeration.
 - [adb_client](https://github.com/cocool97/adb_client) (MIT) — pure-Rust ADB client for `adb` commands.

@@ -6,7 +6,7 @@ use tracing::info;
 
 pub type RuleMap = BTreeMap<(String, String, String), BTreeSet<String>>;
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct SelinuxAuditReport {
     pub avc_lines_matched: usize,
     pub unique_rules: usize,

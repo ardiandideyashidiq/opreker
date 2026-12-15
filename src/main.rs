@@ -3,6 +3,8 @@ mod core;
 mod device;
 mod formats;
 mod fs;
+#[cfg(feature = "mcp")]
+mod mcp;
 mod patch;
 mod util;
 
@@ -451,6 +453,16 @@ enum Commands {
         #[command(subcommand)]
         action: AdbCmd,
     },
+    /// Start an agent-native Model Context Protocol (MCP) server over stdio
+    #[cfg(feature = "mcp")]
+    Mcp {
+        /// Disable all mutating tools (expose read-only inspection/discovery only)
+        #[arg(long, default_value_t = false)]
+        read_only: bool,
+        /// Allow device-mutating ADB/Fastboot tools (flash, erase, reboot, push, shell, install)
+        #[arg(long, default_value_t = false)]
+        allow_device_write: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -494,13 +506,27 @@ enum AdbCmd {
 }
 
 fn main() -> Result<()> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .init();
-
     let cli = Cli::parse();
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    #[cfg(feature = "mcp")]
+    let is_mcp = matches!(cli.command, Commands::Mcp { .. });
+    #[cfg(not(feature = "mcp"))]
+    let is_mcp = false;
+
+    if is_mcp {
+        // MCP stdio transport owns stdout exclusively for JSON-RPC frames.
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .with_writer(std::io::stderr)
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .init();
+    }
+
     match cli.command {
         Commands::Inspect { image, json } => inspect::run_inspect(&image, json),
         Commands::Unpack {
@@ -833,5 +859,10 @@ fn main() -> Result<()> {
                 AdbCmd::Reboot { target } => device::adb::run_adb_reboot(s, t, target.as_deref()),
             }
         }
+        #[cfg(feature = "mcp")]
+        Commands::Mcp {
+            read_only,
+            allow_device_write,
+        } => mcp::run_mcp_server(read_only, allow_device_write),
     }
 }

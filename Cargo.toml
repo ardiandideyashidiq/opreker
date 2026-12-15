@@ -12,6 +12,10 @@ path = "src/main.rs"
 name = "opr"
 path = "src/main.rs"
 
+[features]
+default = ["mcp"]
+mcp = ["dep:rmcp", "dep:schemars", "dep:tokio"]
+
 [dependencies]
 adb_client = { version = "4.0.1", default-features = false }
 aes = "0.8"
@@ -35,11 +39,14 @@ memmap2 = "0.9.12"
 nusb = "0.2.9"
 prost = "0.14"
 rayon = "1.12.0"
+rmcp = { version = "3.15", optional = true, features = ["server", "transport-io", "macros"] }
+schemars = { version = "1.2", optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sevenz-rust2 = "0.28.0"
 sha2 = "0.11"
 tar = "0.4"
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "io-std", "macros"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs", "bzip2-rs", "zstd-rs", "aes-crypto", "time"] }

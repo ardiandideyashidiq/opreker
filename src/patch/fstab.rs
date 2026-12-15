@@ -23,7 +23,7 @@ const ENCRYPT_EXACT: &[&str] = &[
     "encryptable",
 ];
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct FstabPatchReport {
     pub files_scanned: usize,
     pub files_modified: Vec<PathBuf>,

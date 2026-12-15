@@ -1,20 +1,21 @@
 # AGENTS.md (opreker)
 
 ## What this is
-- Single-package pure-Rust CLI (`Cargo.toml`, edition 2024, binary `opreker` with alias `opr`, `default-run = "opreker"`) for Android firmware, filesystem, bootloader, and device handling (`inspect`, `unpack`, `repack`, `dump`, `mount`, `umount`, `status`, `convert`, `simg2img`/`img2simg`/`split-sparse`, `merge-super`/`merge-qcom`, `sdat2img`/`img2sdat`, `pack-payload`, `resize-ext4`, `trim-raw`, `patch-fstab`, `patch-contexts`, `selinux-audit`, `te2cil`, `magisk-patch`, `ksu-patch`, `lk-patch`, `port-rom`, `adb`, `fastboot`).
+- Single-package pure-Rust CLI (`Cargo.toml`, edition 2024, binary `opreker` with alias `opr`, `default-run = "opreker"`) for Android firmware, filesystem, bootloader, and device handling (`inspect`, `unpack`, `repack`, `dump`, `mount`, `umount`, `status`, `convert`, `simg2img`/`img2simg`/`split-sparse`, `merge-super`/`merge-qcom`, `sdat2img`/`img2sdat`, `pack-payload`, `resize-ext4`, `trim-raw`, `patch-fstab`, `patch-contexts`, `selinux-audit`, `te2cil`, `magisk-patch`, `ksu-patch`, `lk-patch`, `port-rom`, `adb`, `fastboot`, `mcp`).
 - Module layout:
   - `src/cli/` — CLI orchestration (`unpack.rs`, `dump.rs`)
   - `src/core/` — `baseline.rs`, `format.rs`, `inspect.rs`, `repack.rs`, `mount.rs`, `overlay.rs`
   - `src/device/` — pure-Rust device transport (`adb.rs` via `adb_client`, `fastboot.rs` via `nusb`)
   - `src/fs/` — pure-Rust filesystem readers/builders (`erofs`, `erofs_build`, `ext4`, `ext4_build`, `f2fs`, `f2fs_build`, `romfs`, `squashfs`)
   - `src/formats/` — container/firmware formats (`sparse`, `lp`, `boot`, `ramdisk`, `dtbo`, `avb`, `boot_artifacts`, `payload`, `sdat`, `merge`, `logo`, `splash`, `amlogic`, `rockchip`, `kdz`, `pac`, `ofp`, `ozip`, `vendor_fmt`, `archive`, `unzip`)
+  - `src/mcp/` — agent-native MCP stdio server (`rmcp`, `schemars`, `tokio`, feature-gated via `mcp`)
   - `src/patch/` — ROM/bootloader patchers (`magisk`, `kernelsu`, `lk`, `fstab`, `selinux`, `port`)
   - `src/util/` — shared primitives (`posix`, `temp::TempDir`, `zip_util`, `progress`)
 
 ## Commands
 - Build/check: `cargo check` | `cargo build` | `cargo build --release`
 - Format/lint: `rustfmt --edition 2024 <files>` | `cargo clippy --all-targets --all-features -D warnings`
-- Tests: `cargo test --release` (138 tests across 6 suites)
+- Tests: `cargo test --release` (139 tests across 7 suites)
 
 ## Runtime/tooling dependencies
 - Core `unpack`/`repack`/`convert`/`patch`/`adb`/`fastboot` paths are **pure Rust** (no external `mkfs.erofs`, `lpmake`, `simg2img`, `magiskboot`, `avbtool`, `dtc`, `adb`, or `fastboot` binaries required at runtime).

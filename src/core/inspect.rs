@@ -14,7 +14,12 @@ struct ImageInfo {
     details: Option<Value>,
 }
 
-pub fn run_inspect(image: &Path, json: bool) -> Result<()> {
+pub fn inspect_image_json(image: &Path) -> Result<Value> {
+    let info = build_image_info(image)?;
+    serde_json::to_value(&info).context("failed to serialize inspect result")
+}
+
+fn build_image_info(image: &Path) -> Result<ImageInfo> {
     let file = File::open(image).with_context(|| format!("failed to open {}", image.display()))?;
     let src = ImageSource::open(&file)?;
     let probe = detect_source(&src)?;
@@ -51,7 +56,11 @@ pub fn run_inspect(image: &Path, json: bool) -> Result<()> {
         ImageKind::Gpt => Some(crate::vendor_fmt::inspect_gpt(&src)?),
         _ => None,
     };
-    let info = ImageInfo { probe, details };
+    Ok(ImageInfo { probe, details })
+}
+
+pub fn run_inspect(image: &Path, json: bool) -> Result<()> {
+    let info = build_image_info(image)?;
     if json {
         println!(
             "{}",
