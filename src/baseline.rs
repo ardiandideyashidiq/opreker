@@ -222,6 +222,76 @@ fn hash_file_raw(path: &Path) -> Result<blake3::Hash> {
     Ok(hasher.finalize())
 }
 
+fn hash_file_raw_seq(path: &Path) -> Result<blake3::Hash> {
+    let file =
+        File::open(path).with_context(|| format!("failed to open {} for hashing", path.display()))?;
+    let meta = file.metadata()?;
+    let mut hasher = blake3::Hasher::new();
+    if meta.len() >= MMAP_HASH_THRESHOLD
+        && let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(&file) }
+    {
+        hasher.update(&mmap);
+        return Ok(hasher.finalize());
+    }
+    let mut reader = file;
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize())
+}
+
+#[derive(Deserialize)]
+struct ManifestQuickEntry {
+    path: String,
+    mode: u16,
+    size: u64,
+    #[serde(default)]
+    hardlink_target: Option<String>,
+}
+
+fn count_dir_entries(dir: &Path) -> Result<usize> {
+    let mut count = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        for entry in fs::read_dir(&cur)? {
+            let entry = entry?;
+            count += 1;
+            if entry.file_type()?.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    Ok(count)
+}
+
+fn quick_manifest_matches_dir(manifest_path: &Path, part_dir: &Path) -> Result<bool> {
+    let entries: Vec<ManifestQuickEntry> = serde_json::from_slice(&fs::read(manifest_path)?)?;
+    let expected_non_root = entries.iter().filter(|e| !e.path.is_empty()).count();
+    if count_dir_entries(part_dir)? != expected_non_root {
+        return Ok(false);
+    }
+    for m in &entries {
+        if m.path.is_empty() {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(part_dir.join(&m.path)) else {
+            return Ok(false);
+        };
+        if (m.mode & 0o170000) == 0o100000
+            && m.hardlink_target.is_none()
+            && (!meta.is_file() || meta.len() != m.size)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub fn compute_partition_baseline(
     config_dir: &Path,
     part_dir: &Path,
@@ -295,6 +365,9 @@ pub fn is_partition_unmodified(
     if sha256_file(&fc_path)? != baseline.file_contexts_sha256 {
         return Ok(false);
     }
+    if !quick_manifest_matches_dir(&manifest_path, part_dir)? {
+        return Ok(false);
+    }
     Ok(compute_dir_fingerprint(part_dir)? == baseline.dir_fingerprint)
 }
 
@@ -342,7 +415,7 @@ pub fn compute_dir_fingerprint(dir: &Path) -> Result<String> {
                 h.update(&[0]);
                 h.update(target.as_os_str().as_encoded_bytes());
             } else if meta.is_file() {
-                let file_hash = hash_file_raw(path)?;
+                let file_hash = hash_file_raw_seq(path)?;
                 h.update(b"F");
                 h.update(rel);
                 h.update(&[0]);

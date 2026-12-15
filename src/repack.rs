@@ -455,7 +455,7 @@ fn build_erofs_from_manifest(
         .ok_or_else(|| anyhow::anyhow!("failed to open mkfs.erofs stdin"))?;
 
     let write_res = (|| -> Result<()> {
-        let mut writer = BufWriter::with_capacity(1024 * 1024, stdin);
+        let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, stdin);
         let mut tar_scratch = TarScratch::new();
         let mut seen_paths = HashSet::with_capacity(manifests.len());
 
@@ -565,7 +565,7 @@ struct TarScratch {
 impl TarScratch {
     fn new() -> Self {
         Self {
-            copy_buf: vec![0u8; 256 * 1024],
+            copy_buf: vec![0u8; 1024 * 1024],
             pax_blob: Vec::with_capacity(1024),
             hex_buf: Vec::with_capacity(256),
             pax_name_buf: [0u8; 100],
@@ -716,14 +716,22 @@ fn write_tar_entry<W: Write>(
 
     match &mut payload {
         TarPayload::File(reader, _) => {
-            let mut rem = actual_size;
-            while rem > 0 {
-                let n = reader.read(&mut tar_scratch.copy_buf)?;
-                if n == 0 {
-                    break;
+            if actual_size >= 1024 * 1024
+                && let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(&*reader) }
+                && mmap.len() as u64 == actual_size
+            {
+                let _ = mmap.advise(memmap2::Advice::Sequential);
+                writer.write_all(&mmap)?;
+            } else {
+                let mut rem = actual_size;
+                while rem > 0 {
+                    let n = reader.read(&mut tar_scratch.copy_buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    writer.write_all(&tar_scratch.copy_buf[..n])?;
+                    rem -= n as u64;
                 }
-                writer.write_all(&tar_scratch.copy_buf[..n])?;
-                rem -= n as u64;
             }
             let pad = ((512 - (actual_size % 512)) % 512) as usize;
             if pad > 0 {
@@ -1181,7 +1189,7 @@ fn build_erofs_from_overlay(
         .ok_or_else(|| anyhow::anyhow!("failed to open mkfs.erofs stdin"))?;
 
     let write_res = (|| -> Result<()> {
-        let mut writer = BufWriter::with_capacity(1024 * 1024, stdin);
+        let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, stdin);
         let mut tar_scratch = TarScratch::new();
         let mut seen_paths = HashSet::with_capacity(manifests.len());
         let has_delta_dir = part_delta.is_dir();
