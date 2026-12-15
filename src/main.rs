@@ -13,6 +13,7 @@ mod logo;
 mod lp;
 mod mount;
 mod overlay;
+mod pac;
 mod payload;
 mod ramdisk;
 mod repack;
@@ -330,6 +331,8 @@ fn run_unpack(
         crate::archive::unpack_tar(image_path, &out_dir, false)?;
     } else if kind == ImageKind::TarGz {
         crate::archive::unpack_tar(image_path, &out_dir, true)?;
+    } else if kind == ImageKind::Pac {
+        crate::pac::unpack_pac(image_path, &src, &out_dir)?;
     } else if let Ok(lp_meta) = parse_lp_metadata(&src) {
         unpack_super(image_path, &out_dir, &config_dir, &src, &lp_meta)?;
     } else {

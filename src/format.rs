@@ -12,6 +12,8 @@ pub const EXT4_MAGIC_OFFSET: u64 = 1024 + 0x38;
 pub const EXT4_SUPER_MAGIC: u16 = 0xEF53;
 pub const F2FS_SUPER_OFFSET: u64 = 1024;
 pub const F2FS_SUPER_MAGIC: u32 = 0xF2F5_2010;
+pub const PAC_MAGIC_OFFSET: u64 = 2116;
+pub const PAC_MAGIC: u32 = 0xFFFA_FFFA;
 pub const DTBO_MAGIC: u32 = 0xD7B7_AB1E;
 pub const MTK_PART_MAGIC: u32 = 0x5888_1688;
 pub const AML_RES_MAGIC: &[u8; 8] = b"AML_RES!";
@@ -38,6 +40,7 @@ pub enum ImageKind {
     Zip,
     Tar,
     TarGz,
+    Pac,
     Raw,
 }
 
@@ -60,6 +63,7 @@ impl ImageKind {
             Self::Zip => "zip",
             Self::Tar => "tar",
             Self::TarGz => "tar_gz",
+            Self::Pac => "pac",
             Self::Raw => "raw",
         }
     }
@@ -151,6 +155,10 @@ pub fn detect_kind(src: &ImageSource) -> Result<ImageKind> {
     let tar_head = read_magic(src, 0, 512)?;
     if crate::archive::is_tar_header(&tar_head) {
         return Ok(ImageKind::Tar);
+    }
+    let pac_head = read_magic(src, PAC_MAGIC_OFFSET, 4)?;
+    if pac_head.len() >= 4 && read_u32_le(&pac_head, 0) == PAC_MAGIC {
+        return Ok(ImageKind::Pac);
     }
     if src.is_sparse() {
         return Ok(ImageKind::Sparse);
