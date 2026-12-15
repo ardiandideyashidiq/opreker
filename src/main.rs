@@ -2,6 +2,7 @@ mod baseline;
 mod boot;
 mod dtbo;
 mod erofs;
+mod erofs_build;
 mod ext4;
 mod format;
 mod inspect;
