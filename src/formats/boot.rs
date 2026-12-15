@@ -805,6 +805,9 @@ fn extract_deep_dtbs(
                 let rel = format!("{dir_rel}/entry_{i}.dtb");
                 entry_meta.file = rel.clone();
                 fs::write(out_dir.join(&rel), entry_bytes)?;
+                if let Ok(dts) = crate::boot_artifacts::fdt_to_dts(entry_bytes) {
+                    let _ = fs::write(out_dir.join(format!("{dir_rel}/entry_{i}.dts")), dts);
+                }
                 files.push(rel);
             }
             let manifest_bytes = serde_json::to_vec_pretty(&dtbo_meta)?;
@@ -823,6 +826,9 @@ fn extract_deep_dtbs(
             for (i, entry_bytes) in entries.iter().enumerate() {
                 let rel = format!("{dir_rel}/entry_{i}.dtb");
                 fs::write(out_dir.join(&rel), entry_bytes)?;
+                if let Ok(dts) = crate::boot_artifacts::fdt_to_dts(entry_bytes) {
+                    let _ = fs::write(out_dir.join(format!("{dir_rel}/entry_{i}.dts")), dts);
+                }
                 files.push(rel);
             }
             let manifest = FdtListManifest {
@@ -886,6 +892,17 @@ pub fn unpack_boot(
     if deep {
         extract_deep_ramdisks(out_dir, &mut meta, &component_blobs)?;
         extract_deep_dtbs(out_dir, &mut meta, &component_blobs)?;
+        if let Some(kernel) = component_blobs.get("kernel")
+            && let Some(ikcfg) = crate::boot_artifacts::extract_ikconfig(kernel)
+        {
+            let _ = fs::write(out_dir.join("boot/ikconfig"), ikcfg);
+        }
+        if let Some(avb_info) = crate::avb::parse_avb_footer(src) {
+            let _ = fs::write(
+                out_dir.join("boot/avb.txt"),
+                crate::avb::format_avb_txt(&avb_info),
+            );
+        }
     }
     let meta_path = config_dir.join("boot.json");
     let meta_bytes = serde_json::to_vec_pretty(&meta)?;

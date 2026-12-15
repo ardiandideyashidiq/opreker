@@ -31,6 +31,7 @@ pub enum ImageKind {
     F2fs,
     Boot,
     VendorBoot,
+    Vbmeta,
     Dtbo,
     Logo,
     Amlogic,
@@ -65,6 +66,7 @@ impl ImageKind {
             Self::F2fs => "f2fs",
             Self::Boot => "boot",
             Self::VendorBoot => "vendor_boot",
+            Self::Vbmeta => "vbmeta",
             Self::Dtbo => "dtbo",
             Self::Logo => "logo",
             Self::Amlogic => "amlogic",
@@ -134,6 +136,9 @@ pub fn detect_kind(src: &ImageSource) -> Result<ImageKind> {
     }
     if magic_starts_with(&head, VENDOR_BOOT_MAGIC) {
         return Ok(ImageKind::VendorBoot);
+    }
+    if magic_starts_with(&head, crate::avb::AVB_MAGIC) {
+        return Ok(ImageKind::Vbmeta);
     }
     if magic_starts_with(&head, ROMFS_MAGIC) {
         return Ok(ImageKind::Romfs);

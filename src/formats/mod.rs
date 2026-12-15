@@ -1,6 +1,8 @@
 pub mod amlogic;
 pub mod archive;
+pub mod avb;
 pub mod boot;
+pub mod boot_artifacts;
 pub mod dtbo;
 pub mod kdz;
 pub mod logo;

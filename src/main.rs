@@ -7,8 +7,8 @@ mod util;
 
 pub(crate) use core::{baseline, format, inspect, mount, overlay, repack};
 pub(crate) use formats::{
-    amlogic, archive, boot, dtbo, kdz, logo, lp, merge, ofp, ozip, pac, payload, ramdisk, rockchip,
-    sdat, sparse, splash, unzip, vendor_fmt,
+    amlogic, archive, avb, boot, boot_artifacts, dtbo, kdz, logo, lp, merge, ofp, ozip, pac,
+    payload, ramdisk, rockchip, sdat, sparse, splash, unzip, vendor_fmt,
 };
 pub(crate) use fs::{erofs, erofs_build, ext4, ext4_build, f2fs, f2fs_build, romfs, squashfs};
 pub(crate) use patch::{fstab, kernelsu, lk, magisk, port, selinux};
