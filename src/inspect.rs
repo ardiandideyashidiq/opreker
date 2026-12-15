@@ -42,6 +42,10 @@ pub fn run_inspect(image: &Path, json: bool) -> Result<()> {
         ImageKind::Amlogic => Some(crate::amlogic::inspect_amlogic(&src)?),
         ImageKind::Rockchip => Some(crate::rockchip::inspect_rockchip(&src)?),
         ImageKind::Romfs => Some(crate::romfs::inspect_romfs(&src)?),
+        ImageKind::UpdateApp => Some(crate::vendor_fmt::inspect_update_app(&src)?),
+        ImageKind::Allwinner => Some(crate::vendor_fmt::inspect_allwinner(&src)?),
+        ImageKind::Nb0 => Some(crate::vendor_fmt::inspect_nb0(&src)?),
+        ImageKind::Gpt => Some(crate::vendor_fmt::inspect_gpt(&src)?),
         _ => None,
     };
     let info = ImageInfo { probe, details };

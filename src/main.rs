@@ -30,6 +30,7 @@ mod sdat;
 mod selinux;
 mod sparse;
 mod unzip;
+mod vendor_fmt;
 
 use crate::baseline::{
     BaselineMetadata, PartitionBaseline, compute_partition_baseline, save_baseline_image_and_hash,
@@ -581,6 +582,14 @@ fn run_unpack(
         crate::ofp::unpack_ofp(image_path, &src, &out_dir)?;
     } else if kind == ImageKind::Ops {
         crate::ofp::unpack_ops(image_path, &src, &out_dir)?;
+    } else if kind == ImageKind::UpdateApp {
+        crate::vendor_fmt::unpack_update_app(&src, &out_dir)?;
+    } else if kind == ImageKind::Allwinner {
+        crate::vendor_fmt::unpack_allwinner(&src, &out_dir)?;
+    } else if kind == ImageKind::Nb0 {
+        crate::vendor_fmt::unpack_nb0(&src, &out_dir)?;
+    } else if kind == ImageKind::Gpt {
+        crate::vendor_fmt::unpack_gpt(&src, &out_dir)?;
     } else if let Ok(lp_meta) = parse_lp_metadata(&src) {
         unpack_super(image_path, &out_dir, &config_dir, &src, &lp_meta)?;
     } else {

@@ -46,6 +46,10 @@ pub enum ImageKind {
     Ozip,
     Ofp,
     Ops,
+    UpdateApp,
+    Allwinner,
+    Nb0,
+    Gpt,
     Raw,
 }
 
@@ -74,6 +78,10 @@ impl ImageKind {
             Self::Ozip => "ozip",
             Self::Ofp => "ofp",
             Self::Ops => "ops",
+            Self::UpdateApp => "update_app",
+            Self::Allwinner => "allwinner",
+            Self::Nb0 => "nb0",
+            Self::Gpt => "gpt",
             Self::Raw => "raw",
         }
     }
@@ -135,6 +143,12 @@ pub fn detect_kind(src: &ImageSource) -> Result<ImageKind> {
     if magic_starts_with(&head, crate::kdz::DZ_MAGIC) {
         return Ok(ImageKind::Dz);
     }
+    if magic_starts_with(&head, crate::vendor_fmt::UPDATE_APP_MAGIC) {
+        return Ok(ImageKind::UpdateApp);
+    }
+    if magic_starts_with(&head, crate::vendor_fmt::IMAGEWTY_MAGIC) {
+        return Ok(ImageKind::Allwinner);
+    }
     if magic_starts_with(&head, crate::ozip::OZIP_MAGIC) {
         return Ok(ImageKind::Ozip);
     }
@@ -185,6 +199,12 @@ pub fn detect_kind(src: &ImageSource) -> Result<ImageKind> {
     let pac_head = read_magic(src, PAC_MAGIC_OFFSET, 4)?;
     if pac_head.len() >= 4 && read_u32_le(&pac_head, 0) == PAC_MAGIC {
         return Ok(ImageKind::Pac);
+    }
+    if crate::vendor_fmt::is_gpt_source(src) {
+        return Ok(ImageKind::Gpt);
+    }
+    if crate::vendor_fmt::is_nb0_source(src) {
+        return Ok(ImageKind::Nb0);
     }
     if src.is_sparse() {
         return Ok(ImageKind::Sparse);
