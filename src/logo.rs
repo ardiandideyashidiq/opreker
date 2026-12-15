@@ -393,42 +393,6 @@ pub fn inspect_logo(src: &ImageSource) -> Result<serde_json::Value> {
 
 const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
-fn known_fullscreen_dims(byte_len: usize) -> Option<(u32, u32)> {
-    const KNOWN: &[(u32, u32)] = &[
-        (1080, 2460),
-        (1080, 2436),
-        (1080, 2400),
-        (1080, 2340),
-        (1080, 2316),
-        (1080, 2280),
-        (1080, 2160),
-        (1080, 1920),
-        (720, 1640),
-        (720, 1612),
-        (720, 1600),
-        (720, 1560),
-        (720, 1520),
-        (720, 1440),
-        (720, 1280),
-        (1440, 3200),
-        (1440, 3120),
-        (1440, 3040),
-        (1440, 2960),
-        (1440, 2560),
-        (1220, 2712),
-        (1260, 2800),
-        (540, 960),
-        (480, 854),
-        (480, 800),
-    ];
-    for &(w, h) in KNOWN {
-        if (w as usize) * (h as usize) * 4 == byte_len {
-            return Some((w, h));
-        }
-    }
-    None
-}
-
 fn score_candidate_dim(data: &[u8], w: usize, h: usize) -> f64 {
     let stride = w * 4;
     let mut diff: u64 = 0;
@@ -465,7 +429,7 @@ fn byte_diversity(data: &[u8]) -> usize {
     count
 }
 
-fn detect_dims_for_group(samples: &[&[u8]], byte_len: usize, max_w: usize) -> Option<(u32, u32)> {
+fn detect_dims_for_group(samples: &[&[u8]], byte_len: usize) -> Option<(u32, u32)> {
     if !byte_len.is_multiple_of(4) {
         return None;
     }
@@ -474,9 +438,6 @@ fn detect_dims_for_group(samples: &[&[u8]], byte_len: usize, max_w: usize) -> Op
     if px < 192 {
         return None;
     }
-    if let Some(dim) = known_fullscreen_dims(byte_len) {
-        return Some(dim);
-    }
 
     let rep = samples
         .iter()
@@ -484,14 +445,20 @@ fn detect_dims_for_group(samples: &[&[u8]], byte_len: usize, max_w: usize) -> Op
         .max_by_key(|d| byte_diversity(d))
         .unwrap_or(&[]);
 
-    let (min_w, min_h) = if px >= 240 { (19, 12) } else { (8, 4) };
+    let (min_w, min_h, max_w, max_h) = if px >= 360 * 360 {
+        (360, 360, 2160, 3840)
+    } else if px >= 240 {
+        (19, 12, 1440, 3200)
+    } else {
+        (8, 4, 1440, 3200)
+    };
     let mut best: Option<(f64, usize, usize)> = None;
     for w in min_w..=px.min(max_w) {
         if !px.is_multiple_of(w) {
             continue;
         }
         let h = px / w;
-        if h < min_h || h > 3200 {
+        if h < min_h || h > max_h {
             continue;
         }
         let score = score_candidate_dim(rep, w, h);
@@ -507,7 +474,7 @@ fn detect_dims_for_group(samples: &[&[u8]], byte_len: usize, max_w: usize) -> Op
     for w in 8..=px.min(max_w) {
         if px.is_multiple_of(w) {
             let h = px / w;
-            if h >= 4 && h <= 3200 {
+            if h >= 4 && h <= max_h {
                 return Some((w as u32, h as u32));
             }
         }
@@ -516,19 +483,13 @@ fn detect_dims_for_group(samples: &[&[u8]], byte_len: usize, max_w: usize) -> Op
 }
 
 fn detect_logo_dimensions(chunk_raws: &[Vec<u8>]) -> Vec<Option<(u32, u32)>> {
-    let mut max_w = 1440usize;
-    for raw in chunk_raws {
-        if let Some((w, _)) = known_fullscreen_dims(raw.len()) {
-            max_w = max_w.max(w as usize);
-        }
-    }
     let mut by_size: HashMap<usize, Vec<&[u8]>> = HashMap::new();
     for raw in chunk_raws {
         by_size.entry(raw.len()).or_default().push(raw.as_slice());
     }
     let mut dim_cache: HashMap<usize, Option<(u32, u32)>> = HashMap::new();
     for (sz, group) in &by_size {
-        dim_cache.insert(*sz, detect_dims_for_group(group, *sz, max_w));
+        dim_cache.insert(*sz, detect_dims_for_group(group, *sz));
     }
     chunk_raws
         .iter()
