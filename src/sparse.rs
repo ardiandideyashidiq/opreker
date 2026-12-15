@@ -19,6 +19,13 @@ pub enum SegmentKind {
     Zero,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum ImageChunk<'a> {
+    Raw(&'a [u8]),
+    Fill { val: u32, phase: usize, len: u64 },
+    Zero(u64),
+}
+
 #[derive(Debug, Clone)]
 pub struct SparseSegment {
     pub out_start: u64,
@@ -305,6 +312,81 @@ impl ImageSource {
 
                     cur_out += take as u64;
                     dst_pos += take;
+                    idx += 1;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Visits `[offset..offset+len]` in order, yielding zero-copy `Raw` slices, `Fill` runs, or
+    /// `Zero` holes without allocating or copying into a scratch buffer.
+    pub fn visit_range<F>(&self, offset: u64, len: u64, mut f: F) -> Result<()>
+    where
+        F: FnMut(ImageChunk<'_>) -> Result<()>,
+    {
+        if len == 0 {
+            return Ok(());
+        }
+        match self {
+            Self::Raw { mmap } => {
+                let start = usize::try_from(offset)
+                    .map_err(|_| anyhow::anyhow!("visit_range offset overflow"))?;
+                let len_usize = usize::try_from(len)
+                    .map_err(|_| anyhow::anyhow!("visit_range length overflow"))?;
+                let end = start
+                    .checked_add(len_usize)
+                    .ok_or_else(|| anyhow::anyhow!("visit_range end overflow"))?;
+                if end > mmap.len() {
+                    bail!("read out of bounds: {offset}..{end} > {}", mmap.len());
+                }
+                f(ImageChunk::Raw(&mmap[start..end]))
+            }
+            Self::Sparse {
+                mmap,
+                total_size,
+                segments,
+            } => {
+                let end = offset
+                    .checked_add(len)
+                    .ok_or_else(|| anyhow::anyhow!("sparse visit_range overflow"))?;
+                if end > *total_size {
+                    bail!("sparse read out of bounds: {offset}..{end} > {total_size}");
+                }
+                let mut idx = segments.partition_point(|s| s.out_end <= offset);
+                let mut cur_out = offset;
+                let mut rem = len;
+
+                while rem > 0 {
+                    let seg = segments
+                        .get(idx)
+                        .ok_or_else(|| anyhow::anyhow!("missing sparse segment at {cur_out}"))?;
+                    let avail = seg.out_end - cur_out;
+                    let take = avail.min(rem);
+
+                    match seg.kind {
+                        SegmentKind::Raw { file_offset } => {
+                            let rel = (cur_out - seg.out_start) as usize;
+                            let src_start = file_offset as usize + rel;
+                            let take_usize = usize::try_from(take)
+                                .map_err(|_| anyhow::anyhow!("raw segment length overflow"))?;
+                            f(ImageChunk::Raw(&mmap[src_start..src_start + take_usize]))?;
+                        }
+                        SegmentKind::Fill(0) | SegmentKind::Zero => {
+                            f(ImageChunk::Zero(take))?;
+                        }
+                        SegmentKind::Fill(val) => {
+                            let phase = ((cur_out - seg.out_start) & 3) as usize;
+                            f(ImageChunk::Fill {
+                                val,
+                                phase,
+                                len: take,
+                            })?;
+                        }
+                    }
+
+                    cur_out += take;
+                    rem -= take;
                     idx += 1;
                 }
                 Ok(())

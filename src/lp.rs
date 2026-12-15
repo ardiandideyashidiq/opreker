@@ -1,9 +1,9 @@
-use crate::sparse::{ImageSource, read_u16_le, read_u32_le, read_u64_le};
+use crate::sparse::{ImageChunk, ImageSource, read_u16_le, read_u32_le, read_u64_le};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 const LP_PARTITION_RESERVED_BYTES: u64 = 4096;
@@ -347,27 +347,96 @@ pub fn extract_partition_raw_with_hash(
     Ok(hash.unwrap_or_default())
 }
 
+fn update_hasher_zeros(hasher: &mut blake3::Hasher, mut len: u64) {
+    static ZERO_BUF: [u8; 256 * 1024] = [0u8; 256 * 1024];
+    while len > 0 {
+        let n = len.min(ZERO_BUF.len() as u64) as usize;
+        hasher.update(&ZERO_BUF[..n]);
+        len -= n as u64;
+    }
+}
+
+fn write_at_logical_pos(
+    file: &mut File,
+    file_pos: &mut u64,
+    logical_pos: &mut u64,
+    bytes: &[u8],
+) -> Result<()> {
+    if *file_pos != *logical_pos {
+        file.seek(SeekFrom::Start(*logical_pos))?;
+        *file_pos = *logical_pos;
+    }
+    file.write_all(bytes)?;
+    let written = bytes.len() as u64;
+    *file_pos += written;
+    *logical_pos += written;
+    Ok(())
+}
+
 fn extract_partition_raw_inner(
     src: &ImageSource,
     part: &LpPartition,
     out_path: &Path,
     compute_hash: bool,
 ) -> Result<Option<String>> {
-    const CHUNK_SIZE: usize = 4 * 1024 * 1024;
-    let reader = PartitionReader::from_partition(src, part);
+    const FILL_BUF_CAP: usize = 256 * 1024;
     let mut file = File::create(out_path)?;
-    let mut scratch = Vec::new();
     let mut hasher = compute_hash.then(blake3::Hasher::new);
-    let mut offset = 0u64;
-    while offset < part.size_bytes {
-        let chunk = ((part.size_bytes - offset) as usize).min(CHUNK_SIZE);
-        let slice = reader.read_slice(offset, chunk, &mut scratch)?;
-        if let Some(ref mut h) = hasher {
-            h.update(&slice);
+    let mut fill_buf = Vec::new();
+    let mut logical_pos = 0u64;
+    let mut file_pos = 0u64;
+
+    for ext in &part.extents {
+        let ext_len = ext.num_sectors * LP_SECTOR_SIZE;
+        if ext.target_type != LP_TARGET_TYPE_LINEAR {
+            if let Some(ref mut h) = hasher {
+                update_hasher_zeros(h, ext_len);
+            }
+            logical_pos += ext_len;
+            continue;
         }
-        file.write_all(&slice)?;
-        offset += chunk as u64;
+
+        let phys_start = ext.target_data * LP_SECTOR_SIZE;
+        src.visit_range(phys_start, ext_len, |chunk| match chunk {
+            ImageChunk::Raw(slice) => {
+                if let Some(ref mut h) = hasher {
+                    h.update(slice);
+                }
+                write_at_logical_pos(&mut file, &mut file_pos, &mut logical_pos, slice)
+            }
+            ImageChunk::Zero(len) => {
+                if let Some(ref mut h) = hasher {
+                    update_hasher_zeros(h, len);
+                }
+                logical_pos += len;
+                Ok(())
+            }
+            ImageChunk::Fill {
+                val,
+                phase,
+                mut len,
+            } => {
+                let buf_len = (len as usize).min(FILL_BUF_CAP);
+                fill_buf.resize(buf_len, 0);
+                let pattern = val.to_le_bytes();
+                for (i, b) in fill_buf.iter_mut().enumerate() {
+                    *b = pattern[(phase + i) & 3];
+                }
+                while len > 0 {
+                    let take = len.min(buf_len as u64) as usize;
+                    let slice = &fill_buf[..take];
+                    if let Some(ref mut h) = hasher {
+                        h.update(slice);
+                    }
+                    write_at_logical_pos(&mut file, &mut file_pos, &mut logical_pos, slice)?;
+                    len -= take as u64;
+                }
+                Ok(())
+            }
+        })?;
     }
+
+    file.set_len(part.size_bytes)?;
     file.flush()?;
     Ok(hasher.map(|h| h.finalize().to_hex().to_string()))
 }
