@@ -1,5 +1,7 @@
 mod baseline;
 mod erofs;
+mod format;
+mod inspect;
 mod lp;
 mod mount;
 mod overlay;
@@ -35,6 +37,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Inspect an Android image and print its detected format and metadata
+    Inspect {
+        /// Path to the image file
+        image: PathBuf,
+        /// Emit machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Unpack a sparse/raw super.img or EROFS partition image losslessly
     Unpack {
         /// Path to super.img or partition image
@@ -126,6 +136,7 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
+        Commands::Inspect { image, json } => inspect::run_inspect(&image, json),
         Commands::Unpack {
             image,
             out,

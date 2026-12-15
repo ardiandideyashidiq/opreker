@@ -1,0 +1,114 @@
+use crate::lp::parse_lp_metadata;
+use crate::sparse::{ImageSource, read_u16_le, read_u32_le};
+use anyhow::Result;
+use serde::Serialize;
+
+pub const PAYLOAD_MAGIC: &[u8; 4] = b"CrAU";
+pub const BOOT_MAGIC: &[u8; 8] = b"ANDROID!";
+pub const VENDOR_BOOT_MAGIC: &[u8; 8] = b"VNDRBOOT";
+pub const EROFS_SUPER_OFFSET: u64 = 1024;
+pub const EROFS_SUPER_MAGIC: u32 = 0xE0F5_E1E2;
+pub const EXT4_MAGIC_OFFSET: u64 = 1024 + 0x38;
+pub const EXT4_SUPER_MAGIC: u16 = 0xEF53;
+pub const DTBO_MAGIC: u32 = 0xD7B7_AB1E;
+pub const ZIP_MAGIC: &[u8; 4] = b"PK\x03\x04";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageKind {
+    Sparse,
+    Super,
+    Erofs,
+    Ext4,
+    Boot,
+    VendorBoot,
+    Dtbo,
+    Payload,
+    Zip,
+    Raw,
+}
+
+impl ImageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sparse => "sparse",
+            Self::Super => "super",
+            Self::Erofs => "erofs",
+            Self::Ext4 => "ext4",
+            Self::Boot => "boot",
+            Self::VendorBoot => "vendor_boot",
+            Self::Dtbo => "dtbo",
+            Self::Payload => "payload",
+            Self::Zip => "zip",
+            Self::Raw => "raw",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbeResult {
+    pub kind: ImageKind,
+    pub size: u64,
+    pub is_sparse: bool,
+    pub sparse_chunks: usize,
+}
+
+fn read_magic(src: &ImageSource, offset: u64, len: usize) -> Result<Vec<u8>> {
+    if offset >= src.len() {
+        return Ok(Vec::new());
+    }
+    let avail = (src.len() - offset).min(len as u64) as usize;
+    let mut buf = vec![0u8; avail];
+    src.read_at(offset, &mut buf)?;
+    Ok(buf)
+}
+
+fn magic_starts_with(buf: &[u8], magic: &[u8]) -> bool {
+    buf.len() >= magic.len() && &buf[..magic.len()] == magic
+}
+
+/// Probes an opened raw/sparse image source without extracting it.
+pub fn detect_source(src: &ImageSource) -> Result<ProbeResult> {
+    let kind = detect_kind(src)?;
+    Ok(ProbeResult {
+        kind,
+        size: src.len(),
+        is_sparse: src.is_sparse(),
+        sparse_chunks: src.chunk_count(),
+    })
+}
+
+pub fn detect_kind(src: &ImageSource) -> Result<ImageKind> {
+    let head = read_magic(src, 0, 8)?;
+    if magic_starts_with(&head, PAYLOAD_MAGIC) {
+        return Ok(ImageKind::Payload);
+    }
+    if magic_starts_with(&head, BOOT_MAGIC) {
+        return Ok(ImageKind::Boot);
+    }
+    if magic_starts_with(&head, VENDOR_BOOT_MAGIC) {
+        return Ok(ImageKind::VendorBoot);
+    }
+    if magic_starts_with(&head, ZIP_MAGIC) {
+        return Ok(ImageKind::Zip);
+    }
+    if head.len() >= 4 && read_u32_le(&head, 0) == DTBO_MAGIC {
+        return Ok(ImageKind::Dtbo);
+    }
+    let ext4_head = read_magic(src, EXT4_MAGIC_OFFSET, 2)?;
+    if ext4_head.len() >= 2 && read_u16_le(&ext4_head, 0) == EXT4_SUPER_MAGIC {
+        return Ok(ImageKind::Ext4);
+    }
+    let erofs_head = read_magic(src, EROFS_SUPER_OFFSET, 4)?;
+    if erofs_head.len() >= 4 && read_u32_le(&erofs_head, 0) == EROFS_SUPER_MAGIC {
+        return Ok(ImageKind::Erofs);
+    }
+    if parse_lp_metadata(src).is_ok() {
+        return Ok(ImageKind::Super);
+    }
+    if src.is_sparse() {
+        return Ok(ImageKind::Sparse);
+    }
+    Ok(ImageKind::Raw)
+}
+
