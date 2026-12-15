@@ -165,6 +165,7 @@ impl LkImage {
         Ok(Self { partitions })
     }
 
+    #[allow(clippy::wrong_self_convention)]
     pub fn to_bytes(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         let count = self.partitions.len();

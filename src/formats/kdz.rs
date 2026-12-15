@@ -302,10 +302,10 @@ pub fn repack_dz(unpacked_dir: &Path, out_path: &Path) -> Result<()> {
     let mut slice_readers: HashMap<String, BufReader<File>> = HashMap::new();
     for ch in &meta.chunks {
         let safe_slice = ch.slice_name.replace(['/', '\\'], "_");
-        if !slice_readers.contains_key(&safe_slice) {
-            let f = File::open(unpacked_dir.join(format!("{safe_slice}.img")))
-                .with_context(|| format!("missing DZ slice {safe_slice}.img"))?;
-            slice_readers.insert(safe_slice, BufReader::with_capacity(256 * 1024, f));
+        if let std::collections::hash_map::Entry::Vacant(e) = slice_readers.entry(safe_slice) {
+            let f = File::open(unpacked_dir.join(format!("{}.img", e.key())))
+                .with_context(|| format!("missing DZ slice {}.img", e.key()))?;
+            e.insert(BufReader::with_capacity(256 * 1024, f));
         }
     }
 

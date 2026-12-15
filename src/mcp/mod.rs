@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 pub struct OprekerMcpServer {
     read_only: bool,
     allow_device_write: bool,
+    #[allow(dead_code)]
     tool_router: ToolRouter<Self>,
 }
 

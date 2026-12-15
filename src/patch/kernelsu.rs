@@ -181,7 +181,7 @@ pub fn run_ksu_patch(
 
     let file = File::open(boot_img)?;
     let src = ImageSource::open(&file)?;
-    unpack_boot(boot_img, &src, fmt, &work_dir, true)?;
+    unpack_boot(boot_img, &src, fmt, work_dir, true)?;
 
     let kernel_path = work_dir.join("boot").join("kernel");
     let detected_kmi = if kernel_path.is_file() {
@@ -192,7 +192,7 @@ pub fn run_ksu_patch(
     };
 
     let (ksu_init, kernelsu_ko) = resolve_ksu_assets(opts, detected_kmi.as_deref())?;
-    let ramdisk_dir = find_ramdisk_dir(&work_dir)?;
+    let ramdisk_dir = find_ramdisk_dir(work_dir)?;
 
     if ramdisk_dir.join(".backup").join(".magisk").exists() {
         bail!("cannot patch a Magisk-patched image with KernelSU");
@@ -212,7 +212,7 @@ pub fn run_ksu_patch(
     fs::write(&ko_path, &kernelsu_ko)?;
     set_exec_mode(&ko_path, 0o755)?;
 
-    crate::boot::repack_boot(&work_dir, &out_path)?;
+    crate::boot::repack_boot(work_dir, &out_path)?;
     let effective_kmi = opts.kmi.clone().or(detected_kmi);
     info!(
         out = %out_path.display(),

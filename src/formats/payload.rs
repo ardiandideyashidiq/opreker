@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tracing::info;
 
-#[allow(dead_code)]
+#[allow(dead_code, clippy::all)]
 mod proto {
     include!(concat!(env!("OUT_DIR"), "/chromeos_update_engine.rs"));
 }
@@ -225,7 +225,7 @@ impl Read for RangeReader<'_> {
         let n = (rem.min(buf.len() as u64)) as usize;
         self.src
             .read_at(self.pos, &mut buf[..n])
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+            .map_err(io::Error::other)?;
         self.pos += n as u64;
         Ok(n)
     }
@@ -328,7 +328,7 @@ fn zero_range(file: &File, offset: u64, len: u64) -> Result<()> {
             return Ok(());
         }
     }
-    const ZERO: [u8; 1024 * 1024] = [0u8; 1024 * 1024];
+    static ZERO: [u8; 1024 * 1024] = [0u8; 1024 * 1024];
     let mut off = offset;
     let mut rem = len;
     while rem > 0 {
@@ -378,13 +378,13 @@ fn apply_operation(
             let mut offset = 0u64;
             for ext in &op.dst_extents {
                 let len = ext.num_blocks.unwrap_or(0) * block_size;
-                if let Some(block) = ext.start_block {
-                    if block != u64::MAX {
-                        let start = block
-                            .checked_mul(block_size)
-                            .ok_or_else(|| anyhow!("zero extent offset overflow"))?;
-                        zero_range(out_file, start, len)?;
-                    }
+                if let Some(block) = ext.start_block
+                    && block != u64::MAX
+                {
+                    let start = block
+                        .checked_mul(block_size)
+                        .ok_or_else(|| anyhow!("zero extent offset overflow"))?;
+                    zero_range(out_file, start, len)?;
                 }
                 offset += len;
             }

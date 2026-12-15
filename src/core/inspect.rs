@@ -76,16 +76,15 @@ pub fn run_inspect(image: &Path, json: bool) -> Result<()> {
         }
         if let Some(details) = &info.details
             && let Some(obj) = details.as_object()
+            && let Some(parts) = obj.get("partitions").and_then(Value::as_array)
         {
-            if let Some(parts) = obj.get("partitions").and_then(Value::as_array) {
-                println!("partitions: {}", parts.len());
-                for part in parts {
-                    if let (Some(name), Some(size)) = (
-                        part.get("name").and_then(Value::as_str),
-                        part.get("size_bytes").and_then(Value::as_u64),
-                    ) {
-                        println!("  - {name}: {size} bytes");
-                    }
+            println!("partitions: {}", parts.len());
+            for part in parts {
+                if let (Some(name), Some(size)) = (
+                    part.get("name").and_then(Value::as_str),
+                    part.get("size_bytes").and_then(Value::as_u64),
+                ) {
+                    println!("  - {name}: {size} bytes");
                 }
             }
         }

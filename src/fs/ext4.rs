@@ -202,10 +202,7 @@ impl<'a> Ext4Volume<'a> {
         if desc_size as u32 > block_size {
             bail!("invalid ext4 descriptor size {desc_size}");
         }
-        let group_count = if blocks_per_group > 247 && blocks_count > blocks_per_group as u64 {
-            let data_blocks = blocks_count.saturating_sub(first_data_block as u64);
-            data_blocks.div_ceil(blocks_per_group as u64)
-        } else if blocks_per_group > 0 {
+        let group_count = if blocks_per_group > 0 {
             let data_blocks = blocks_count.saturating_sub(first_data_block as u64);
             data_blocks.div_ceil(blocks_per_group as u64)
         } else {

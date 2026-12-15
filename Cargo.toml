@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [[bin]]
 name = "opr"
-path = "src/main.rs"
+path = "src/bin/opr.rs"
 
 [features]
 default = ["mcp"]

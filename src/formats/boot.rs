@@ -235,7 +235,7 @@ fn parse_boot(src: &ImageSource, magic: &[u8; 8]) -> Result<ParsedBoot> {
     }
     let mut head = [0u8; 48];
     src.read_at(0, &mut head)?;
-    if &head[..8] != &magic[..] {
+    if head[..8] != magic[..] {
         bail!("missing expected boot image magic");
     }
     if magic == VENDOR_BOOT_MAGIC {

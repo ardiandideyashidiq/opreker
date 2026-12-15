@@ -306,10 +306,7 @@ fn quick_manifest_matches_dir(manifest_path: &Path, part_dir: &Path) -> Result<b
             }
         }
     }
-    if count_dir_entries(part_dir)? != expected_present {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(count_dir_entries(part_dir)? == expected_present)
 }
 
 pub fn compute_partition_baseline(

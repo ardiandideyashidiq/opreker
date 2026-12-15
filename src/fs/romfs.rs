@@ -51,6 +51,7 @@ fn blake3_hex(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_count_and_extract(
     data: &[u8],
     first: usize,

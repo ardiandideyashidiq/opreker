@@ -83,7 +83,7 @@ fn split_segment_name(name: &str) -> Option<(&str, &str)> {
 }
 
 fn write_zeros<W: Write>(writer: &mut W, mut bytes: u64) -> Result<()> {
-    const ZEROS: [u8; 65536] = [0u8; 65536];
+    static ZEROS: [u8; 65536] = [0u8; 65536];
     while bytes > 0 {
         let n = (bytes as usize).min(ZEROS.len());
         writer.write_all(&ZEROS[..n])?;

@@ -236,9 +236,9 @@ pub fn run_magisk_patch(
 
     let file = File::open(boot_img)?;
     let src = ImageSource::open(&file)?;
-    unpack_boot(boot_img, &src, fmt, &work_dir, true)?;
+    unpack_boot(boot_img, &src, fmt, work_dir, true)?;
 
-    let ramdisk_dir = find_ramdisk_dir(&work_dir)?;
+    let ramdisk_dir = find_ramdisk_dir(work_dir)?;
     let backup_dir = ramdisk_dir.join(".backup");
     fs::create_dir_all(&backup_dir)?;
 
@@ -286,7 +286,7 @@ pub fn run_magisk_patch(
         }
     }
 
-    crate::boot::repack_boot(&work_dir, &out_path)?;
+    crate::boot::repack_boot(work_dir, &out_path)?;
     info!(
         out = %out_path.display(),
         kernel_patches = kernel_patches_applied,

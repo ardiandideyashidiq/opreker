@@ -11,6 +11,7 @@ const FASTBOOT_SUBCLASS: u8 = 0x42;
 const FASTBOOT_PROTOCOL: u8 = 0x03;
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct FastbootDeviceInfo {
     pub serial: String,
     pub vendor_id: u16,
@@ -101,6 +102,7 @@ pub fn list_fastboot_devices() -> Result<Vec<FastbootDeviceInfo>> {
     Ok(out)
 }
 
+#[allow(dead_code)]
 pub struct FastbootClient {
     _interface: Interface,
     writer: nusb::io::EndpointWrite<Bulk>,

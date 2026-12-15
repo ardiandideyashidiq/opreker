@@ -420,6 +420,7 @@ pub(crate) fn read_u64_le(buf: &[u8], off: usize) -> u64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use std::io::Write;
@@ -540,7 +541,7 @@ mod tests {
 
 /// Writes a single `ImageChunk` (`Raw`, `Fill`, or `Zero`) to `writer`.
 pub fn write_chunk<W: std::io::Write>(writer: &mut W, chunk: ImageChunk<'_>) -> Result<()> {
-    const ZEROS: [u8; 65536] = [0u8; 65536];
+    static ZEROS: [u8; 65536] = [0u8; 65536];
     match chunk {
         ImageChunk::Raw(bytes) => Ok(writer.write_all(bytes)?),
         ImageChunk::Fill {

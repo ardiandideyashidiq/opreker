@@ -242,10 +242,11 @@ pub(crate) fn rebuild_dtbo(
         1
     };
     let mut start = align_up(table_end, alignment);
-    if meta.first_data_offset > 0 && (meta.first_data_offset as u64) >= table_end {
-        if meta.first_data_offset as u64 % alignment == 0 {
-            start = meta.first_data_offset as u64;
-        }
+    if meta.first_data_offset > 0
+        && (meta.first_data_offset as u64) >= table_end
+        && (meta.first_data_offset as u64).is_multiple_of(alignment)
+    {
+        start = meta.first_data_offset as u64;
     }
     let mut offsets = Vec::with_capacity(meta.entries.len());
     let mut pos = start;
@@ -261,7 +262,7 @@ pub(crate) fn rebuild_dtbo(
     }
     let mut total_size = pos;
     if !meta.entries.is_empty()
-        && meta.total_size as u64 % alignment == 0
+        && (meta.total_size as u64).is_multiple_of(alignment)
         && total_size < meta.total_size as u64
     {
         total_size = meta.total_size as u64;
