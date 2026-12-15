@@ -241,6 +241,7 @@ pub fn run_repack(
                 serde_json::from_slice(&fs::read(&manifest_path)?)?;
             build_erofs_from_manifest(
                 &pb.name,
+                &config_dir,
                 &part_dir,
                 &manifests,
                 out_path,
@@ -459,6 +460,7 @@ pub fn run_repack(
 
                 build_erofs_from_manifest(
                     &part.name,
+                    &config_dir,
                     &part_dir,
                     &manifests,
                     &img_path,
@@ -523,21 +525,216 @@ pub fn run_repack(
     Ok(())
 }
 
+struct FsConfigRule {
+    uid: u32,
+    gid: u32,
+    perm: u16,
+    capabilities_hex: Option<String>,
+}
+
+fn normalize_config_rel(raw_path: &str, part_name: &str) -> String {
+    let trimmed = raw_path.trim_start_matches('/');
+    if trimmed == part_name || trimmed == "." {
+        String::new()
+    } else if let Some(rest) = trimmed.strip_prefix(&format!("{part_name}/")) {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn unescape_file_context_path(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(next) = chars.next()
+        {
+            out.push(next);
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn load_fs_config(config_dir: &Path, part_name: &str) -> HashMap<String, FsConfigRule> {
+    let path = config_dir.join(format!("{part_name}_fs_config"));
+    let Ok(text) = fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(raw_p), Some(uid_s), Some(gid_s), Some(mode_s)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (Ok(uid), Ok(gid), Ok(perm)) = (
+            uid_s.parse::<u32>(),
+            gid_s.parse::<u32>(),
+            u16::from_str_radix(mode_s, 8),
+        ) else {
+            continue;
+        };
+        let mut capabilities_hex = None;
+        for extra in parts {
+            if let Some(cap) = extra.strip_prefix("capabilities=") {
+                let hex = cap
+                    .strip_prefix("0x")
+                    .or_else(|| cap.strip_prefix("0X"))
+                    .unwrap_or(cap);
+                if !hex.is_empty() {
+                    capabilities_hex = Some(hex.to_string());
+                }
+            }
+        }
+        let rel = normalize_config_rel(raw_p, part_name);
+        map.insert(
+            rel,
+            FsConfigRule {
+                uid,
+                gid,
+                perm: perm & 0o7777,
+                capabilities_hex,
+            },
+        );
+    }
+    map
+}
+
+fn load_file_contexts(config_dir: &Path, part_name: &str) -> HashMap<String, String> {
+    let path = config_dir.join(format!("{part_name}_file_contexts"));
+    let Ok(text) = fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(raw_p), Some(ctx)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let unescaped = unescape_file_context_path(raw_p);
+        let rel = normalize_config_rel(&unescaped, part_name);
+        map.insert(rel, ctx.to_string());
+    }
+    map
+}
+
+fn set_xattr_raw(xattrs: &mut Vec<XattrEntry>, name: &str, raw: Vec<u8>) {
+    let value_hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(existing) = xattrs.iter_mut().find(|x| x.name == name) {
+        existing.value_hex = value_hex;
+        existing.raw_value = raw;
+    } else {
+        xattrs.push(XattrEntry {
+            name: name.to_string(),
+            value_hex,
+            raw_value: raw,
+        });
+    }
+}
+
+fn set_xattr_hex(xattrs: &mut Vec<XattrEntry>, name: &str, hex: &str) {
+    if let Some(existing) = xattrs.iter_mut().find(|x| x.name == name) {
+        existing.value_hex = hex.to_string();
+        existing.raw_value.clear();
+    } else {
+        xattrs.push(XattrEntry {
+            name: name.to_string(),
+            value_hex: hex.to_string(),
+            raw_value: Vec::new(),
+        });
+    }
+}
+
+fn apply_fs_config_and_contexts(
+    m: &mut FileManifestEntry,
+    fs_cfg: &HashMap<String, FsConfigRule>,
+    fc: &HashMap<String, String>,
+) {
+    if let Some(rule) = fs_cfg.get(&m.path) {
+        m.uid = rule.uid;
+        m.gid = rule.gid;
+        m.mode = (m.mode & S_IFMT) | rule.perm;
+        if let Some(cap) = &rule.capabilities_hex {
+            set_xattr_hex(&mut m.xattrs, "security.capability", cap);
+        }
+    }
+    if let Some(ctx) = fc.get(&m.path) {
+        let mut raw = ctx.as_bytes().to_vec();
+        raw.push(0);
+        set_xattr_raw(&mut m.xattrs, "security.selinux", raw);
+    }
+}
+
+fn build_selinux_by_parent(
+    manifests: &[FileManifestEntry],
+    fc: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    for m in manifests {
+        if (m.mode & S_IFMT) == S_IFREG
+            && let Some(ctx) = fc.get(&m.path).or(m.selinux_context.as_ref())
+        {
+            let parent = Path::new(&m.path)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            map.entry(parent).or_insert_with(|| ctx.clone());
+        }
+    }
+    for m in manifests {
+        if let Some(ctx) = fc.get(&m.path).or(m.selinux_context.as_ref()) {
+            let parent = Path::new(&m.path)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            map.entry(parent).or_insert_with(|| ctx.clone());
+        }
+    }
+    for (p, ctx) in fc {
+        let parent = Path::new(p)
+            .parent()
+            .map(|pp| pp.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        map.entry(parent).or_insert_with(|| ctx.clone());
+    }
+    map
+}
+
 fn build_erofs_from_manifest(
     part_name: &str,
+    config_dir: &Path,
     part_dir: &Path,
     manifests: &[FileManifestEntry],
     out_img: &Path,
     compress: &str,
     _workers: usize,
 ) -> Result<()> {
+    let fs_cfg = load_fs_config(config_dir, part_name);
+    let fc = load_file_contexts(config_dir, part_name);
+    let selinux_by_parent = build_selinux_by_parent(manifests, &fc);
+
     let mut entries = Vec::with_capacity(manifests.len());
     let mut seen_paths = HashSet::with_capacity(manifests.len());
 
-    for m in manifests {
+    for orig_m in manifests {
+        let mut m = orig_m.clone();
+        apply_fs_config_and_contexts(&mut m, &fs_cfg, &fc);
+
         if m.path.is_empty() {
             entries.push(ErofsBuildEntry {
-                manifest: m.clone(),
+                manifest: m,
                 payload: ErofsPayload::None,
             });
             seen_paths.insert(String::new());
@@ -551,10 +748,10 @@ fn build_erofs_from_manifest(
                 // Unprivileged extraction cannot materialize device nodes; preserve the
                 // manifest metadata so rebuilds still emit the original special file.
                 entries.push(ErofsBuildEntry {
-                    manifest: m.clone(),
+                    manifest: m,
                     payload: ErofsPayload::None,
                 });
-                seen_paths.insert(m.path.clone());
+                seen_paths.insert(orig_m.path.clone());
                 continue;
             }
             warn!(partition = part_name, path = %m.path, "repack.entry.missing_on_disk");
@@ -570,14 +767,22 @@ fn build_erofs_from_manifest(
             ErofsPayload::File(full_path)
         };
         entries.push(ErofsBuildEntry {
-            manifest: m.clone(),
+            manifest: m,
             payload,
         });
-        seen_paths.insert(m.path.clone());
+        seen_paths.insert(orig_m.path.clone());
     }
 
     // Also include any user-added files on disk that were not in manifest.json.
-    collect_new_entries(part_dir, part_dir, &seen_paths, &mut entries)?;
+    collect_new_entries(
+        part_dir,
+        part_dir,
+        &seen_paths,
+        &fs_cfg,
+        &fc,
+        &selinux_by_parent,
+        &mut entries,
+    )?;
 
     build_erofs_image(part_name, entries, None, out_img, compress)
 }
@@ -586,6 +791,9 @@ fn collect_new_entries(
     root: &Path,
     dir: &Path,
     seen: &HashSet<String>,
+    fs_cfg: &HashMap<String, FsConfigRule>,
+    fc: &HashMap<String, String>,
+    selinux_by_parent: &HashMap<String, String>,
     entries_out: &mut Vec<ErofsBuildEntry>,
 ) -> Result<()> {
     let mut dir_entries: Vec<_> = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
@@ -617,28 +825,39 @@ fn collect_new_entries(
             } else {
                 ErofsPayload::None
             };
+            let (def_uid, def_gid) = default_android_owner(&rel);
+            let mut m = FileManifestEntry {
+                path: rel.clone(),
+                nid: 0,
+                mode,
+                uid: def_uid,
+                gid: def_gid,
+                size: meta.len(),
+                mtime: meta.mtime().max(0) as u64,
+                mtime_nsec: meta.mtime_nsec().max(0) as u32,
+                rdev: None,
+                symlink_target,
+                hardlink_target: None,
+                selinux_context: None,
+                capabilities_hex: None,
+                xattrs: inherit_selinux_xattr(&rel, selinux_by_parent),
+            };
+            apply_fs_config_and_contexts(&mut m, fs_cfg, fc);
             entries_out.push(ErofsBuildEntry {
-                manifest: FileManifestEntry {
-                    path: rel.clone(),
-                    nid: 0,
-                    mode,
-                    uid: meta.uid(),
-                    gid: meta.gid(),
-                    size: meta.len(),
-                    mtime: meta.mtime().max(0) as u64,
-                    mtime_nsec: meta.mtime_nsec().max(0) as u32,
-                    rdev: None,
-                    symlink_target,
-                    hardlink_target: None,
-                    selinux_context: None,
-                    capabilities_hex: None,
-                    xattrs: Vec::new(),
-                },
+                manifest: m,
                 payload,
             });
         }
         if meta.is_dir() {
-            collect_new_entries(root, &path, seen, entries_out)?;
+            collect_new_entries(
+                root,
+                &path,
+                seen,
+                fs_cfg,
+                fc,
+                selinux_by_parent,
+                entries_out,
+            )?;
         }
     }
     Ok(())
@@ -1168,8 +1387,10 @@ fn run_repack_partition_in_super(
             .with_context(|| format!("failed to read {}", manifest_path.display()))?,
     )
     .with_context(|| format!("failed to parse {}", manifest_path.display()))?;
+    let part_config_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
     build_erofs_from_manifest(
         part_name,
+        part_config_dir,
         part_dir,
         &manifests,
         out_path,
@@ -1183,4 +1404,107 @@ fn run_repack_partition_in_super(
         "partition.repack.complete"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_work(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn repack_applies_fs_config_file_contexts_and_inherits_new_files() {
+        let work = temp_work("opreker_fscfg_patch");
+        let cfg = work.join("config");
+        let part_dir = work.join("system");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(part_dir.join("bin")).unwrap();
+        fs::write(part_dir.join("bin/existing"), b"old").unwrap();
+        fs::write(part_dir.join("bin/newtool"), b"new").unwrap();
+
+        let manifests = vec![
+            FileManifestEntry {
+                path: String::new(),
+                nid: 0,
+                mode: S_IFDIR | 0o755,
+                uid: 0,
+                gid: 0,
+                size: 0,
+                mtime: 0,
+                mtime_nsec: 0,
+                rdev: None,
+                symlink_target: None,
+                hardlink_target: None,
+                selinux_context: Some("u:object_r:system_file:s0".into()),
+                capabilities_hex: None,
+                xattrs: vec![],
+            },
+            FileManifestEntry {
+                path: "bin/existing".into(),
+                nid: 0,
+                mode: S_IFREG | 0o644,
+                uid: 0,
+                gid: 0,
+                size: 3,
+                mtime: 0,
+                mtime_nsec: 0,
+                rdev: None,
+                symlink_target: None,
+                hardlink_target: None,
+                selinux_context: Some("u:object_r:system_file:s0".into()),
+                capabilities_hex: None,
+                xattrs: vec![],
+            },
+        ];
+
+        fs::write(
+            cfg.join("system_fs_config"),
+            "system 0 0 0755\nsystem/bin/existing 0 2000 0755 capabilities=0x0100000200000000\n",
+        )
+        .unwrap();
+        fs::write(
+            cfg.join("system_file_contexts"),
+            "/system u:object_r:system_file:s0\n/system/bin/existing u:object_r:toolbox_exec:s0\n",
+        )
+        .unwrap();
+
+        let out_img = work.join("rebuilt.img");
+        build_erofs_from_manifest("system", &cfg, &part_dir, &manifests, &out_img, "lz4", 1)
+            .unwrap();
+
+        let f = File::open(&out_img).unwrap();
+        let src = ImageSource::open(&f).unwrap();
+        let reader = PartitionReader::from_whole_image(&src);
+        let vol = ErofsVolume::open(&reader).unwrap();
+        let rebuilt = vol.scan_manifests().unwrap();
+
+        let ex = rebuilt.iter().find(|m| m.path == "bin/existing").unwrap();
+        assert_eq!(ex.uid, 0);
+        assert_eq!(ex.gid, 2000);
+        assert_eq!(ex.mode & 0o7777, 0o755);
+        assert_eq!(
+            ex.selinux_context.as_deref(),
+            Some("u:object_r:toolbox_exec:s0")
+        );
+        assert_eq!(ex.capabilities_hex.as_deref(), Some("0100000200000000"));
+
+        let nt = rebuilt.iter().find(|m| m.path == "bin/newtool").unwrap();
+        assert_eq!(nt.uid, 0);
+        assert_eq!(nt.gid, 2000);
+        assert_eq!(
+            nt.selinux_context.as_deref(),
+            Some("u:object_r:toolbox_exec:s0")
+        );
+
+        let _ = fs::remove_dir_all(&work);
+    }
 }
