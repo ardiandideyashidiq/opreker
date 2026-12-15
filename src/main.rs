@@ -26,6 +26,7 @@ mod ramdisk;
 mod repack;
 mod rockchip;
 mod romfs;
+mod sdat;
 mod selinux;
 mod sparse;
 mod unzip;
@@ -278,6 +279,33 @@ enum Commands {
         #[arg(long, default_value_t = 1)]
         align: u64,
     },
+    /// Convert Android OTA transfer.list + new.dat(.br) into a raw .img
+    Sdat2Img {
+        /// Path to <part>.transfer.list
+        transfer_list: PathBuf,
+        /// Path to <part>.new.dat or <part>.new.dat.br
+        new_dat: PathBuf,
+        /// Output raw .img path (defaults to <part>.img)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+    /// Convert a raw/sparse .img into Android OTA transfer.list + new.dat(.br)
+    Img2Sdat {
+        /// Input .img path
+        image: PathBuf,
+        /// Output directory (defaults to input image directory)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Output file prefix (defaults to input image stem)
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Compress output as .new.dat.br using Brotli
+        #[arg(long, default_value_t = false)]
+        br: bool,
+        /// Brotli compression quality (0..11, default 6)
+        #[arg(long, default_value_t = 6)]
+        quality: u32,
+    },
 }
 
 fn main() -> Result<()> {
@@ -429,6 +457,18 @@ fn main() -> Result<()> {
         }
         Commands::Te2Cil { input, out } => selinux::run_te2cil(&input, out.as_deref()),
         Commands::TrimRaw { image, align } => merge::run_trim_raw(&image, align).map(|_| ()),
+        Commands::Sdat2Img {
+            transfer_list,
+            new_dat,
+            out,
+        } => sdat::run_sdat2img(&transfer_list, &new_dat, out.as_deref()).map(|_| ()),
+        Commands::Img2Sdat {
+            image,
+            out,
+            prefix,
+            br,
+            quality,
+        } => sdat::run_img2sdat(&image, out.as_deref(), prefix.as_deref(), br, quality).map(|_| ()),
     }
 }
 
