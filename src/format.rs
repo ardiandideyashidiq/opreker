@@ -10,6 +10,8 @@ pub const EROFS_SUPER_OFFSET: u64 = 1024;
 pub const EROFS_SUPER_MAGIC: u32 = 0xE0F5_E1E2;
 pub const EXT4_MAGIC_OFFSET: u64 = 1024 + 0x38;
 pub const EXT4_SUPER_MAGIC: u16 = 0xEF53;
+pub const F2FS_SUPER_OFFSET: u64 = 1024;
+pub const F2FS_SUPER_MAGIC: u32 = 0xF2F5_2010;
 pub const DTBO_MAGIC: u32 = 0xD7B7_AB1E;
 pub const MTK_PART_MAGIC: u32 = 0x5888_1688;
 pub const AML_RES_MAGIC: &[u8; 8] = b"AML_RES!";
@@ -24,6 +26,7 @@ pub enum ImageKind {
     Super,
     Erofs,
     Ext4,
+    F2fs,
     Boot,
     VendorBoot,
     Dtbo,
@@ -43,6 +46,7 @@ impl ImageKind {
             Self::Super => "super",
             Self::Erofs => "erofs",
             Self::Ext4 => "ext4",
+            Self::F2fs => "f2fs",
             Self::Boot => "boot",
             Self::VendorBoot => "vendor_boot",
             Self::Dtbo => "dtbo",
@@ -129,6 +133,10 @@ pub fn detect_kind(src: &ImageSource) -> Result<ImageKind> {
     let erofs_head = read_magic(src, EROFS_SUPER_OFFSET, 4)?;
     if erofs_head.len() >= 4 && read_u32_le(&erofs_head, 0) == EROFS_SUPER_MAGIC {
         return Ok(ImageKind::Erofs);
+    }
+    let f2fs_head = read_magic(src, F2FS_SUPER_OFFSET, 4)?;
+    if f2fs_head.len() >= 4 && read_u32_le(&f2fs_head, 0) == F2FS_SUPER_MAGIC {
+        return Ok(ImageKind::F2fs);
     }
     if parse_lp_metadata(src).is_ok() {
         return Ok(ImageKind::Super);

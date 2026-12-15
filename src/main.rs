@@ -5,6 +5,7 @@ mod dtbo;
 mod erofs;
 mod erofs_build;
 mod ext4;
+mod f2fs;
 mod format;
 mod inspect;
 mod logo;
@@ -26,6 +27,7 @@ use crate::baseline::{
 
 use crate::erofs::{ErofsVolume, FileManifestEntry};
 use crate::ext4::Ext4Volume;
+use crate::f2fs::F2fsVolume;
 use crate::format::ImageKind;
 use crate::lp::{LpMetadata, PartitionReader, extract_partition_raw_with_hash, parse_lp_metadata};
 use crate::sparse::ImageSource;
@@ -483,6 +485,10 @@ fn unpack_super_dir(
                     )?;
                     info!(partition = %part.name, "partition.unpack.start");
                     vol.extract_all(&part.name, &part_out, apply_xattrs)?
+                } else if kind == ImageKind::F2fs {
+                    let vol = F2fsVolume::open(&reader)?;
+                    info!(partition = %part.name, "partition.unpack.start");
+                    vol.extract_all(&part.name, &part_out)?
                 } else {
                     let vol = match ErofsVolume::open(&reader) {
                         Ok(v) => v,
@@ -561,6 +567,10 @@ fn unpack_partition(
         )?;
         info!(partition = part_name, "partition.unpack.start");
         vol.extract_all(part_name, &part_out, apply_xattrs)?
+    } else if kind == ImageKind::F2fs {
+        let vol = F2fsVolume::open(&reader)?;
+        info!(partition = part_name, "partition.unpack.start");
+        vol.extract_all(part_name, &part_out)?
     } else {
         let vol = ErofsVolume::open(&reader)?;
         info!(partition = part_name, "partition.unpack.start");

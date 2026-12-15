@@ -28,6 +28,7 @@ pub fn run_inspect(image: &Path, json: bool) -> Result<()> {
         ImageKind::VendorBoot => Some(crate::boot::inspect_boot(&src, "vendor_boot")?),
         ImageKind::Dtbo => Some(crate::dtbo::inspect_dtbo(&src)?),
         ImageKind::Ext4 => Some(crate::ext4::inspect_ext4(&src)?),
+        ImageKind::F2fs => Some(crate::f2fs::inspect_f2fs(&src)?),
         ImageKind::Logo => Some(crate::logo::inspect_logo(&src)?),
         ImageKind::Amlogic => Some(crate::amlogic::inspect_amlogic(&src)?),
         ImageKind::Rockchip => Some(crate::rockchip::inspect_rockchip(&src)?),
