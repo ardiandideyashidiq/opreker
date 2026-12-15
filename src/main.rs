@@ -262,6 +262,22 @@ enum Commands {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
+    /// Convert SELinux .te allow rules to .cil format
+    Te2Cil {
+        /// Input .te file path
+        input: PathBuf,
+        /// Output .cil file path (defaults to <input_stem>.cil)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+    /// Trim trailing zero bytes from a raw image file in place
+    TrimRaw {
+        /// Path to raw .img file
+        image: PathBuf,
+        /// Optional byte alignment for trimmed size (e.g. 4096; defaults to 1)
+        #[arg(long, default_value_t = 1)]
+        align: u64,
+    },
 }
 
 fn main() -> Result<()> {
@@ -411,6 +427,8 @@ fn main() -> Result<()> {
             };
             kernelsu::run_ksu_patch(&boot, out.as_deref(), &opts).map(|_| ())
         }
+        Commands::Te2Cil { input, out } => selinux::run_te2cil(&input, out.as_deref()),
+        Commands::TrimRaw { image, align } => merge::run_trim_raw(&image, align).map(|_| ()),
     }
 }
 

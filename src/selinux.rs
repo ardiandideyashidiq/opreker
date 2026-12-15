@@ -237,6 +237,87 @@ pub fn run_selinux_audit(
     Ok(report)
 }
 
+/// Converts SELinux `.te` `allow` rules into Android `.cil` S-expressions.
+pub fn te_to_cil(te_rules: &str) -> (String, usize) {
+    let mut cil_rules = Vec::new();
+    let mut skipped = 0usize;
+
+    for raw_line in te_rules.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 4 || tokens[0] != "allow" {
+            skipped += 1;
+            continue;
+        }
+        let source = tokens[1];
+        let Some((target, clazz)) = tokens[2].split_once(':') else {
+            skipped += 1;
+            continue;
+        };
+        if target.is_empty() || clazz.is_empty() {
+            skipped += 1;
+            continue;
+        }
+
+        let perms: Vec<String> = if tokens[3].starts_with('{') {
+            let body = tokens[3..].join(" ");
+            let Some(inner) = body.split('{').nth(1).and_then(|s| s.split('}').next()) else {
+                skipped += 1;
+                continue;
+            };
+            inner
+                .split_whitespace()
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        } else {
+            vec![tokens[3].trim_end_matches(';').to_string()]
+        };
+
+        if perms.is_empty() || perms.iter().any(String::is_empty) {
+            skipped += 1;
+            continue;
+        }
+        cil_rules.push(format!(
+            "(allow {source} {target} ({clazz} ({})))",
+            perms.join(" ")
+        ));
+    }
+
+    let mut out = cil_rules.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    (out, skipped)
+}
+
+pub fn run_te2cil(input: &Path, output: Option<&Path>) -> Result<()> {
+    let te =
+        fs::read_to_string(input).with_context(|| format!("failed to read {}", input.display()))?;
+    let (cil, skipped) = te_to_cil(&te);
+    let out_path = match output {
+        Some(p) => p.to_path_buf(),
+        None => input.with_extension("cil"),
+    };
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&out_path, &cil)
+        .with_context(|| format!("failed to write {}", out_path.display()))?;
+    info!(
+        out = %out_path.display(),
+        rules = cil.lines().count(),
+        skipped,
+        "selinux.te2cil.complete"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,5 +367,20 @@ mod tests {
         assert_eq!(r2.cil_lines_appended, 0);
 
         let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn converts_te_rules_to_cil() {
+        let te = "\
+# comment
+allow init vendor_file:file { read open };
+allow hal_audio sysfs:file getattr;
+";
+        let (cil, skipped) = te_to_cil(te);
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            cil,
+            "(allow init vendor_file (file (read open)))\n(allow hal_audio sysfs (file (getattr)))\n"
+        );
     }
 }

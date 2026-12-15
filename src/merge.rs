@@ -451,6 +451,50 @@ pub fn run_merge_qcom(
     Ok(report)
 }
 
+/// Trims trailing zero bytes from a raw image file in place, optionally aligning up to `align`.
+pub fn run_trim_raw(image: &Path, align: u64) -> Result<(u64, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(image)
+        .with_context(|| format!("failed to open {} for trimming", image.display()))?;
+    let orig_size = file.metadata()?.len();
+    let mut pos = orig_size;
+    let mut buf = vec![0u8; 1024 * 1024];
+
+    while pos > 0 {
+        let chunk_len = (pos as usize).min(buf.len());
+        let start = pos - chunk_len as u64;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buf[..chunk_len])?;
+        if let Some(last_nz) = buf[..chunk_len].iter().rposition(|&b| b != 0) {
+            pos = start + last_nz as u64 + 1;
+            break;
+        }
+        pos = start;
+    }
+
+    let align = align.max(1);
+    let new_size = if pos == 0 {
+        0
+    } else {
+        pos.div_ceil(align).saturating_mul(align).min(orig_size)
+    };
+    if new_size < orig_size {
+        file.set_len(new_size)?;
+    }
+    info!(
+        image = %image.display(),
+        orig_size,
+        new_size,
+        saved = orig_size.saturating_sub(new_size),
+        "trim_raw.complete"
+    );
+    Ok((orig_size, new_size))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,6 +548,28 @@ mod tests {
         assert!(merged[..512].iter().all(|&b| b == 0xAA));
         assert!(merged[512..1024].iter().all(|&b| b == 0x00));
         assert!(merged[1024..1536].iter().all(|&b| b == 0xBB));
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn trim_raw_removes_trailing_zeros_with_alignment() {
+        let work = std::env::temp_dir().join(format!("opreker_trim_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(&work).unwrap();
+        let img = work.join("test.img");
+        let mut data = vec![0x5Au8; 5000];
+        data.resize(16384, 0);
+        fs::write(&img, data).unwrap();
+
+        let (orig, trimmed) = run_trim_raw(&img, 4096).unwrap();
+        assert_eq!(orig, 16384);
+        assert_eq!(trimmed, 8192);
+        assert_eq!(fs::metadata(&img).unwrap().len(), 8192);
+
+        let (orig2, trimmed2) = run_trim_raw(&img, 1).unwrap();
+        assert_eq!(orig2, 8192);
+        assert_eq!(trimmed2, 5000);
 
         let _ = fs::remove_dir_all(&work);
     }
