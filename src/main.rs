@@ -5,6 +5,7 @@ mod inspect;
 mod lp;
 mod mount;
 mod overlay;
+mod payload;
 mod repack;
 mod sparse;
 mod unzip;
@@ -15,6 +16,7 @@ use crate::baseline::{
 };
 
 use crate::erofs::{ErofsVolume, FileManifestEntry};
+use crate::format::ImageKind;
 use crate::lp::{LpMetadata, PartitionReader, extract_partition_raw_with_hash, parse_lp_metadata};
 use crate::sparse::ImageSource;
 use anyhow::{Context, Result, bail};
@@ -29,7 +31,10 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(name = "opreker", about = "Blazing-fast lossless Android image unpacker")]
+#[command(
+    name = "opreker",
+    about = "Blazing-fast lossless Android image unpacker"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -58,6 +63,12 @@ enum Commands {
         /// Number of rayon worker threads (defaults to all logical CPUs)
         #[arg(short, long)]
         jobs: Option<usize>,
+        /// Comma-separated partition names to extract (payload images only)
+        #[arg(long)]
+        partitions: Option<String>,
+        /// Skip SHA-256 verification of extracted payload partitions
+        #[arg(long, default_value_t = false)]
+        no_verify: bool,
     },
     /// Repack an unpacked directory back into a lossless super.img
     Repack {
@@ -142,7 +153,16 @@ fn main() -> Result<()> {
             out,
             apply_xattrs,
             jobs,
-        } => run_unpack(&image, out.as_deref(), apply_xattrs, jobs),
+            partitions,
+            no_verify,
+        } => run_unpack(
+            &image,
+            out.as_deref(),
+            apply_xattrs,
+            jobs,
+            partitions.as_deref(),
+            !no_verify,
+        ),
         Commands::Repack {
             dir,
             out,
@@ -200,6 +220,8 @@ fn run_unpack(
     out_opt: Option<&Path>,
     apply_xattrs: bool,
     jobs: Option<usize>,
+    partitions: Option<&str>,
+    verify_payload: bool,
 ) -> Result<()> {
     let total_t0 = Instant::now();
 
@@ -256,7 +278,17 @@ fn run_unpack(
         "image.indexed"
     );
 
-    if let Ok(lp_meta) = parse_lp_metadata(&src) {
+    let kind = crate::format::detect_kind(&src)?;
+    if kind == ImageKind::Payload {
+        crate::payload::run_unpack_payload(
+            image_path,
+            &src,
+            &out_dir,
+            partitions,
+            verify_payload,
+            jobs,
+        )?;
+    } else if let Ok(lp_meta) = parse_lp_metadata(&src) {
         unpack_super(image_path, &out_dir, &config_dir, &src, &lp_meta)?;
     } else {
         unpack_partition(image_path, &out_dir, &config_dir, &src, apply_xattrs)?;
@@ -527,7 +559,11 @@ fn write_partition_metadata(
         };
         let perm = m.mode & 0o7777;
         if let Some(cap) = &m.capabilities_hex {
-            writeln!(fs_cfg, "{rel} {} {} {perm:04o} capabilities=0x{cap}", m.uid, m.gid)?;
+            writeln!(
+                fs_cfg,
+                "{rel} {} {} {perm:04o} capabilities=0x{cap}",
+                m.uid, m.gid
+            )?;
         } else {
             writeln!(fs_cfg, "{rel} {} {} {perm:04o}", m.uid, m.gid)?;
         }

@@ -23,6 +23,7 @@ pub fn run_inspect(image: &Path, json: bool) -> Result<()> {
             serde_json::to_value(parse_lp_metadata(&src)?)
                 .context("failed to serialize super metadata")?,
         ),
+        ImageKind::Payload => Some(crate::payload::inspect_payload(&src)?),
         _ => None,
     };
     let info = ImageInfo { probe, details };
