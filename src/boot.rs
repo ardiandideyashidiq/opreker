@@ -1,5 +1,6 @@
 use crate::baseline::{copy_file_fast_verified, sha256_file};
-use crate::format::{BOOT_MAGIC, VENDOR_BOOT_MAGIC};
+use crate::dtbo::{DtboMetadata, parse_dtbo_bytes, rebuild_dtbo};
+use crate::format::{BOOT_MAGIC, DTBO_MAGIC, VENDOR_BOOT_MAGIC};
 use crate::ramdisk::{
     Compression, CpioManifest, RamdiskMetadata, cpio_dir_fingerprint, detect_compression,
     extract_ramdisk, is_cpio_blob, repack_ramdisk_from_dir,
@@ -12,6 +13,8 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use tracing::{info, warn};
+
+const FDT_MAGIC: u32 = 0xD00D_FEED;
 
 const BOOT_HEADER_V0_SIZE: u32 = 1632;
 const BOOT_HEADER_V1_SIZE: u32 = 1648;
@@ -50,6 +53,23 @@ pub struct RamdiskExtraction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DtbExtraction {
+    pub component: String,
+    pub kind: String,
+    pub dir_relpath: String,
+    pub manifest_relpath: String,
+    pub dir_fingerprint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FdtListManifest {
+    format: String,
+    entries: Vec<String>,
+    #[serde(default)]
+    trailing_zeros: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootMetadata {
     pub format: String,
     pub header_version: u32,
@@ -82,6 +102,8 @@ pub struct BootMetadata {
     pub vendor_ramdisk_entries: Vec<VendorRamdiskEntryMeta>,
     #[serde(default)]
     pub ramdisks: Vec<RamdiskExtraction>,
+    #[serde(default)]
+    pub dtbs: Vec<DtbExtraction>,
     #[serde(default)]
     pub compression: Option<String>,
 }
@@ -334,6 +356,7 @@ fn parse_boot(src: &ImageSource, magic: &[u8; 8]) -> Result<ParsedBoot> {
         components,
         vendor_ramdisk_entries: Vec::new(),
         ramdisks: Vec::new(),
+        dtbs: Vec::new(),
         compression,
     };
     Ok(ParsedBoot {
@@ -421,6 +444,7 @@ fn parse_modern_boot(src: &ImageSource, version: u32) -> Result<ParsedBoot> {
         components,
         vendor_ramdisk_entries: Vec::new(),
         ramdisks: Vec::new(),
+        dtbs: Vec::new(),
         compression,
     };
     Ok(ParsedBoot {
@@ -564,6 +588,7 @@ fn parse_vendor_boot(src: &ImageSource) -> Result<ParsedBoot> {
         components,
         vendor_ramdisk_entries,
         ramdisks: Vec::new(),
+        dtbs: Vec::new(),
         compression,
     };
     Ok(ParsedBoot {
@@ -648,6 +673,180 @@ fn extract_deep_ramdisks(
     Ok(())
 }
 
+fn parse_fdt_list(blob: &[u8]) -> Option<(Vec<&[u8]>, usize)> {
+    let mut entries = Vec::new();
+    let mut off = 0usize;
+    while off + 8 <= blob.len() {
+        let magic = u32::from_be_bytes(blob[off..off + 4].try_into().ok()?);
+        if magic != FDT_MAGIC {
+            if blob[off..].iter().all(|&b| b == 0) && !entries.is_empty() {
+                return Some((entries, blob.len() - off));
+            }
+            return None;
+        }
+        let totalsize = u32::from_be_bytes(blob[off + 4..off + 8].try_into().ok()?) as usize;
+        if totalsize < 40 || off + totalsize > blob.len() {
+            return None;
+        }
+        entries.push(&blob[off..off + totalsize]);
+        off += totalsize;
+    }
+    if entries.is_empty() || off != blob.len() {
+        if !entries.is_empty() && blob[off..].iter().all(|&b| b == 0) {
+            return Some((entries, blob.len() - off));
+        }
+        return None;
+    }
+    Some((entries, 0))
+}
+
+fn hash_dtb_entries(
+    unpacked_dir: &Path,
+    manifest_bytes: &[u8],
+    files: &[String],
+) -> Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(manifest_bytes);
+    for rel in files {
+        hasher.update(rel.as_bytes());
+        let path = unpacked_dir.join(rel);
+        if path.is_file() {
+            hasher.update(b"file");
+            hasher.update(&fs::read(&path)?);
+        } else {
+            hasher.update(b"missing");
+        }
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn dtb_dir_fingerprint(
+    unpacked_dir: &Path,
+    manifest_path: &Path,
+    extraction: &DtbExtraction,
+) -> Result<String> {
+    let manifest_bytes = fs::read(manifest_path)?;
+    let files: Vec<String> = match extraction.kind.as_str() {
+        "dtbo" => {
+            let meta: DtboMetadata = serde_json::from_slice(&manifest_bytes)?;
+            meta.entries.into_iter().map(|e| e.file).collect()
+        }
+        "fdt" => {
+            let manifest: FdtListManifest = serde_json::from_slice(&manifest_bytes)?;
+            manifest.entries
+        }
+        other => bail!("unsupported dtb extraction kind '{other}'"),
+    };
+    hash_dtb_entries(unpacked_dir, &manifest_bytes, &files)
+}
+
+fn repack_dtb_from_dir(
+    unpacked_dir: &Path,
+    manifest_path: &Path,
+    extraction: &DtbExtraction,
+) -> Result<Vec<u8>> {
+    let manifest_bytes = fs::read(manifest_path)?;
+    match extraction.kind.as_str() {
+        "dtbo" => {
+            let meta: DtboMetadata = serde_json::from_slice(&manifest_bytes)?;
+            let mut built = HashMap::new();
+            for entry in &meta.entries {
+                let path = unpacked_dir.join(&entry.file);
+                let data = fs::read(&path)
+                    .with_context(|| format!("failed to read dtb entry {}", path.display()))?;
+                built.insert(entry.file.clone(), data);
+            }
+            rebuild_dtbo(&meta, &built)
+        }
+        "fdt" => {
+            let manifest: FdtListManifest = serde_json::from_slice(&manifest_bytes)?;
+            let mut out = Vec::new();
+            for rel in &manifest.entries {
+                let path = unpacked_dir.join(rel);
+                let data = fs::read(&path)
+                    .with_context(|| format!("failed to read dtb entry {}", path.display()))?;
+                out.extend_from_slice(&data);
+            }
+            if manifest.trailing_zeros > 0 {
+                out.resize(out.len() + manifest.trailing_zeros, 0);
+            }
+            Ok(out)
+        }
+        other => bail!("unsupported dtb extraction kind '{other}'"),
+    }
+}
+
+fn extract_deep_dtbs(
+    out_dir: &Path,
+    meta: &mut BootMetadata,
+    blobs: &HashMap<String, Vec<u8>>,
+) -> Result<()> {
+    let targets = [
+        ("dtb", "dtb", "config/dtb.json"),
+        ("recovery_dtbo", "dtb/recovery", "config/recovery_dtbo.json"),
+    ];
+    for (component, dir_rel, manifest_rel) in targets {
+        let Some(blob) = blobs.get(component) else {
+            continue;
+        };
+        if blob.len() < 8 {
+            continue;
+        }
+        let magic = u32::from_be_bytes(blob[..4].try_into().unwrap());
+        let dir = out_dir.join(dir_rel);
+        let manifest_path = out_dir.join(manifest_rel);
+        if magic == DTBO_MAGIC {
+            let (mut dtbo_meta, entries) = parse_dtbo_bytes(blob)?;
+            fs::create_dir_all(&dir)?;
+            let mut files = Vec::with_capacity(dtbo_meta.entries.len());
+            for (i, (entry_meta, entry_bytes)) in
+                dtbo_meta.entries.iter_mut().zip(entries.iter()).enumerate()
+            {
+                let rel = format!("{dir_rel}/entry_{i}.dtb");
+                entry_meta.file = rel.clone();
+                fs::write(out_dir.join(&rel), entry_bytes)?;
+                files.push(rel);
+            }
+            let manifest_bytes = serde_json::to_vec_pretty(&dtbo_meta)?;
+            fs::write(&manifest_path, &manifest_bytes)?;
+            let fingerprint = hash_dtb_entries(out_dir, &manifest_bytes, &files)?;
+            meta.dtbs.push(DtbExtraction {
+                component: component.to_string(),
+                kind: "dtbo".to_string(),
+                dir_relpath: dir_rel.to_string(),
+                manifest_relpath: manifest_rel.to_string(),
+                dir_fingerprint: fingerprint,
+            });
+        } else if let Some((entries, trailing_zeros)) = parse_fdt_list(blob) {
+            fs::create_dir_all(&dir)?;
+            let mut files = Vec::with_capacity(entries.len());
+            for (i, entry_bytes) in entries.iter().enumerate() {
+                let rel = format!("{dir_rel}/entry_{i}.dtb");
+                fs::write(out_dir.join(&rel), entry_bytes)?;
+                files.push(rel);
+            }
+            let manifest = FdtListManifest {
+                format: "fdt".to_string(),
+                entries: files.clone(),
+                trailing_zeros,
+            };
+            let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+            fs::write(&manifest_path, &manifest_bytes)?;
+            let fingerprint = hash_dtb_entries(out_dir, &manifest_bytes, &files)?;
+            meta.dtbs.push(DtbExtraction {
+                component: component.to_string(),
+                kind: "fdt".to_string(),
+                dir_relpath: dir_rel.to_string(),
+                manifest_relpath: manifest_rel.to_string(),
+                dir_fingerprint: fingerprint,
+            });
+        } else {
+            warn!(component = %component, magic = format_args!("0x{magic:08x}"), "dtb.deep.skip_unknown");
+        }
+    }
+    Ok(())
+}
+
 pub fn unpack_boot(
     image_path: &Path,
     src: &ImageSource,
@@ -686,6 +885,7 @@ pub fn unpack_boot(
     }
     if deep {
         extract_deep_ramdisks(out_dir, &mut meta, &component_blobs)?;
+        extract_deep_dtbs(out_dir, &mut meta, &component_blobs)?;
     }
     let meta_path = config_dir.join("boot.json");
     let meta_bytes = serde_json::to_vec_pretty(&meta)?;
@@ -740,6 +940,21 @@ fn component_bytes_map(
                     info!(component = %comp.name, "ramdisk.repack.changed");
                     let blob =
                         repack_ramdisk_from_dir(&dir, &manifest, extraction.metadata.compression)?;
+                    built.insert(comp.name.clone(), blob);
+                }
+                continue;
+            }
+        }
+        if let Some(extraction) = meta.dtbs.iter().find(|d| d.component == comp.name) {
+            let dir = unpacked_dir.join(&extraction.dir_relpath);
+            let manifest_path = unpacked_dir.join(&extraction.manifest_relpath);
+            if manifest_path.is_file() && dir.is_dir() {
+                let fingerprint = dtb_dir_fingerprint(unpacked_dir, &manifest_path, extraction)?;
+                if fingerprint == extraction.dir_fingerprint {
+                    built.insert(comp.name.clone(), fs::read(unpacked_dir.join(&comp.file))?);
+                } else {
+                    info!(component = %comp.name, kind = %extraction.kind, "dtb.repack.changed");
+                    let blob = repack_dtb_from_dir(unpacked_dir, &manifest_path, extraction)?;
                     built.insert(comp.name.clone(), blob);
                 }
                 continue;
@@ -975,6 +1190,18 @@ fn boot_is_unmodified(
             return Ok(false);
         }
     }
+    for extraction in &meta.dtbs {
+        let dir = unpacked_dir.join(&extraction.dir_relpath);
+        let manifest_path = unpacked_dir.join(&extraction.manifest_relpath);
+        if !dir.is_dir() || !manifest_path.is_file() {
+            return Ok(false);
+        }
+        if dtb_dir_fingerprint(unpacked_dir, &manifest_path, extraction)?
+            != extraction.dir_fingerprint
+        {
+            return Ok(false);
+        }
+    }
     Ok(true)
 }
 
@@ -1117,5 +1344,24 @@ mod tests {
         assert_ne!(fs::read(&repacked2).unwrap(), fs::read(&img_path).unwrap());
         assert!(fs::metadata(&repacked2).unwrap().len() >= fs::metadata(&img_path).unwrap().len());
         let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn boot_dtb_fdt_extract_and_repack_roundtrip() {
+        let mut fdt0 = vec![0u8; 64];
+        fdt0[0..4].copy_from_slice(&FDT_MAGIC.to_be_bytes());
+        fdt0[4..8].copy_from_slice(&64u32.to_be_bytes());
+        let mut fdt1 = vec![0u8; 48];
+        fdt1[0..4].copy_from_slice(&FDT_MAGIC.to_be_bytes());
+        fdt1[4..8].copy_from_slice(&48u32.to_be_bytes());
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&fdt0);
+        blob.extend_from_slice(&fdt1);
+
+        let (entries, trailing) = parse_fdt_list(&blob).unwrap();
+        assert_eq!(trailing, 0);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], fdt0.as_slice());
+        assert_eq!(entries[1], fdt1.as_slice());
     }
 }

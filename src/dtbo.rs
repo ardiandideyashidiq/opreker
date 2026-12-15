@@ -74,7 +74,7 @@ fn blake3_hex(data: &[u8]) -> String {
     blake3::hash(data).to_hex().to_string()
 }
 
-fn parse_dtbo_bytes(data: &[u8]) -> Result<(DtboMetadata, Vec<Vec<u8>>)> {
+pub(crate) fn parse_dtbo_bytes(data: &[u8]) -> Result<(DtboMetadata, Vec<Vec<u8>>)> {
     if data.len() < HEADER_SIZE as usize {
         bail!("dtbo image too small for header");
     }
@@ -228,7 +228,10 @@ pub fn unpack_dtbo(image_path: &Path, src: &ImageSource, out_dir: &Path) -> Resu
     Ok(())
 }
 
-fn rebuild_dtbo(meta: &DtboMetadata, built: &HashMap<String, Vec<u8>>) -> Result<Vec<u8>> {
+pub(crate) fn rebuild_dtbo(
+    meta: &DtboMetadata,
+    built: &HashMap<String, Vec<u8>>,
+) -> Result<Vec<u8>> {
     let entry_stride = meta.dt_entry_size.max(ENTRY_SIZE) as usize;
     let table_end = (meta.dt_entries_offset as u64)
         .checked_add((meta.entries.len() as u64) * (entry_stride as u64))
