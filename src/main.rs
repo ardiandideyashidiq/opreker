@@ -402,6 +402,26 @@ enum Commands {
         #[arg(long)]
         size_mb: Option<u64>,
     },
+    /// Convert a partition image between EROFS, Ext4, and F2FS (pure Rust)
+    Convert {
+        /// Input partition image (.img, raw or sparse)
+        image: PathBuf,
+        /// Target filesystem: erofs, ext4, or f2fs
+        #[arg(long)]
+        to: String,
+        /// Output image path (defaults to <stem>.<to>.img)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// EROFS compression algorithm when --to erofs (default lz4)
+        #[arg(short = 'z', long, default_value = "lz4")]
+        compress: String,
+        /// Optional minimum size in MiB when --to ext4 or f2fs
+        #[arg(long)]
+        size_mb: Option<u64>,
+        /// Output Android sparse image
+        #[arg(long, default_value_t = false)]
+        sparse: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -634,6 +654,15 @@ fn main() -> Result<()> {
             out,
             size_mb,
         } => ext4_build::run_resize_ext4(&image, out.as_deref(), size_mb).map(|_| ()),
+        Commands::Convert {
+            image,
+            to,
+            out,
+            compress,
+            size_mb,
+            sparse,
+        } => repack::run_convert_image(&image, &to, out.as_deref(), &compress, size_mb, sparse)
+            .map(|_| ()),
     }
 }
 

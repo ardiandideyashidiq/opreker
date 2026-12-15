@@ -4,6 +4,7 @@ use crate::baseline::{
 };
 use crate::erofs::{ErofsVolume, FileManifestEntry, XattrEntry};
 use crate::erofs_build::{ErofsBuildEntry, ErofsPayload, build_erofs_image};
+use crate::format::ImageKind;
 use crate::lp::{LpMetadata, PartitionReader, extract_partition_raw, parse_lp_metadata};
 use crate::overlay::{
     AttrOverride, DeltaMetadata, default_android_owner, delta_part_dir, is_hidden_in_backing,
@@ -1435,6 +1436,136 @@ pub fn run_patch_contexts(dir: &Path, partition: &str) -> Result<usize> {
     Ok(updated)
 }
 
+/// Converts a partition image between EROFS, Ext4, and F2FS in pure Rust.
+pub fn run_convert_image(
+    input: &Path,
+    target_fs: &str,
+    out_opt: Option<&Path>,
+    compress: &str,
+    size_mb: Option<u64>,
+    sparse: bool,
+) -> Result<PathBuf> {
+    let target = target_fs.to_ascii_lowercase();
+    if !matches!(target.as_str(), "erofs" | "ext4" | "f2fs") {
+        bail!("unsupported target filesystem '{target_fs}' (expected erofs, ext4, or f2fs)");
+    }
+
+    let file = File::open(input).with_context(|| format!("failed to open {}", input.display()))?;
+    let src = ImageSource::open(&file)?;
+    let kind = crate::format::detect_kind(&src)?;
+    if !matches!(kind, ImageKind::Erofs | ImageKind::Ext4 | ImageKind::F2fs) {
+        bail!(
+            "cannot convert '{}' (expected erofs, ext4, or f2fs image)",
+            kind.as_str()
+        );
+    }
+
+    let part_name = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("partition");
+    let out_path = match out_opt {
+        Some(p) => p.to_path_buf(),
+        None => input
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!("{part_name}.{target}.img")),
+    };
+
+    let work = std::env::temp_dir().join(format!(
+        "opreker_convert_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&work);
+    let extract_dir = work.join("root");
+    fs::create_dir_all(&extract_dir)?;
+
+    let res = (|| -> Result<PathBuf> {
+        let reader = PartitionReader::from_whole_image(&src);
+        let entries: Vec<ErofsBuildEntry> = match kind {
+            ImageKind::Erofs => {
+                let vol = ErofsVolume::open(&reader)?;
+                let manifests = vol.extract_all(part_name, &extract_dir, false)?;
+                let mut out = Vec::with_capacity(manifests.len());
+                for m in manifests {
+                    let ftype = m.mode & S_IFMT;
+                    let payload = if ftype == S_IFREG {
+                        let p = if m.path.is_empty() {
+                            extract_dir.clone()
+                        } else {
+                            extract_dir.join(&m.path)
+                        };
+                        if p.is_file() {
+                            ErofsPayload::File(p)
+                        } else {
+                            ErofsPayload::None
+                        }
+                    } else {
+                        ErofsPayload::None
+                    };
+                    out.push(ErofsBuildEntry {
+                        manifest: m,
+                        payload,
+                    });
+                }
+                out
+            }
+            ImageKind::Ext4 => {
+                let vol = crate::ext4::Ext4Volume::open(&reader)?;
+                vol.extract_all(part_name, &extract_dir, false)?;
+                collect_entries_from_dir(&extract_dir, None, part_name)?
+            }
+            ImageKind::F2fs => {
+                let vol = crate::f2fs::F2fsVolume::open(&reader)?;
+                vol.extract_all(part_name, &extract_dir)?;
+                collect_entries_from_dir(&extract_dir, None, part_name)?
+            }
+            _ => unreachable!(),
+        };
+
+        let raw_out = if sparse {
+            work.join("out.raw.img")
+        } else {
+            out_path.clone()
+        };
+        let min_bytes = size_mb.map(|mb| mb * 1024 * 1024);
+
+        match target.as_str() {
+            "erofs" => {
+                crate::erofs_build::build_erofs_image(
+                    part_name, entries, None, &raw_out, compress,
+                )?;
+            }
+            "ext4" => {
+                crate::ext4_build::build_ext4_image(&entries, part_name, &raw_out, min_bytes)?;
+            }
+            "f2fs" => {
+                crate::f2fs_build::build_f2fs_image(&entries, part_name, &raw_out, min_bytes)?;
+            }
+            _ => unreachable!(),
+        }
+
+        if sparse {
+            crate::sparse::run_img2simg(&raw_out, &out_path, 4096)?;
+        }
+        info!(
+            from = kind.as_str(),
+            to = %target,
+            sparse,
+            out = %out_path.display(),
+            "convert.complete"
+        );
+        Ok(out_path.clone())
+    })();
+
+    let _ = fs::remove_dir_all(&work);
+    res
+}
+
 fn apply_xattr_overrides(xattrs: &mut Vec<XattrEntry>, ov: &AttrOverride) {
     if !ov.removed_xattrs.is_empty() {
         xattrs.retain(|x| !ov.removed_xattrs.contains(&x.name));
@@ -1630,6 +1761,51 @@ mod tests {
             nt.selinux_context.as_deref(),
             Some("u:object_r:toolbox_exec:s0")
         );
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn convert_ext4_erofs_f2fs_roundtrip() {
+        let work = std::env::temp_dir().join(format!("opreker_convert_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(&work).unwrap();
+
+        let entries = vec![ErofsBuildEntry {
+            manifest: FileManifestEntry {
+                path: "hello.txt".to_string(),
+                nid: 0,
+                mode: S_IFREG | 0o644,
+                uid: 0,
+                gid: 0,
+                size: 13,
+                mtime: 1,
+                mtime_nsec: 0,
+                rdev: None,
+                symlink_target: None,
+                hardlink_target: None,
+                selinux_context: None,
+                capabilities_hex: None,
+                xattrs: vec![],
+            },
+            payload: ErofsPayload::Bytes(b"convert_works".to_vec()),
+        }];
+
+        let ext4_img = work.join("part.img");
+        crate::ext4_build::build_ext4_image(&entries, "part", &ext4_img, None).unwrap();
+
+        let erofs_img = work.join("part.erofs.img");
+        run_convert_image(&ext4_img, "erofs", Some(&erofs_img), "lz4", None, false).unwrap();
+
+        let f2fs_img = work.join("part.f2fs.img");
+        run_convert_image(&erofs_img, "f2fs", Some(&f2fs_img), "lz4", None, false).unwrap();
+
+        let ext4_back = work.join("part.back.img");
+        run_convert_image(&f2fs_img, "ext4", Some(&ext4_back), "lz4", None, false).unwrap();
+
+        let f = File::open(&ext4_back).unwrap();
+        let src = ImageSource::open(&f).unwrap();
+        assert_eq!(crate::format::detect_kind(&src).unwrap(), ImageKind::Ext4);
 
         let _ = fs::remove_dir_all(&work);
     }
