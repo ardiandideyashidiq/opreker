@@ -8,6 +8,7 @@ mod erofs_build;
 mod ext4;
 mod ext4_build;
 mod f2fs;
+mod f2fs_build;
 mod format;
 mod fstab;
 mod inspect;
