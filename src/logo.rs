@@ -438,22 +438,14 @@ fn byte_diversity(data: &[u8]) -> usize {
     count
 }
 
-fn detect_dims_for_group(samples: &[&[u8]], byte_len: usize) -> Option<(u32, u32)> {
+fn candidate_dims_for_size(byte_len: usize) -> Vec<(usize, usize)> {
     if !byte_len.is_multiple_of(4) {
-        return None;
+        return Vec::new();
     }
     let px = byte_len / 4;
-    // Skip tiny synthetic test payloads that are not real display assets.
     if px < 192 {
-        return None;
+        return Vec::new();
     }
-
-    let rep = samples
-        .iter()
-        .copied()
-        .max_by_key(|d| byte_diversity(d))
-        .unwrap_or(&[]);
-
     let (min_w, min_h, max_w, max_h) = if px >= 360 * 360 {
         (360, 360, 2160, 3840)
     } else if px >= 240 {
@@ -461,34 +453,45 @@ fn detect_dims_for_group(samples: &[&[u8]], byte_len: usize) -> Option<(u32, u32
     } else {
         (8, 4, 1440, 3200)
     };
-    let mut best: Option<(f64, usize, usize)> = None;
+    let mut cands = Vec::new();
     for w in min_w..=px.min(max_w) {
         if !px.is_multiple_of(w) {
             continue;
         }
         let h = px / w;
-        if h < min_h || h > max_h {
-            continue;
+        if h >= min_h && h <= max_h {
+            cands.push((w, h));
         }
-        let score = score_candidate_dim(rep, w, h);
+    }
+    if cands.is_empty() {
+        for w in 8..=px.min(max_w) {
+            if px.is_multiple_of(w) {
+                let h = px / w;
+                if h >= 4 && h <= max_h {
+                    cands.push((w, h));
+                    break;
+                }
+            }
+        }
+    }
+    cands
+}
+
+fn best_dim_for_sample(data: &[u8], cands: &[(usize, usize)]) -> Option<(u32, u32)> {
+    if cands.is_empty() {
+        return None;
+    }
+    if cands.len() == 1 {
+        return Some((cands[0].0 as u32, cands[0].1 as u32));
+    }
+    let mut best: Option<(f64, usize, usize)> = None;
+    for &(w, h) in cands {
+        let score = score_candidate_dim(data, w, h);
         if best.is_none_or(|(b_score, _, _)| score < b_score) {
             best = Some((score, w, h));
         }
     }
-    if let Some((_, w, h)) = best {
-        return Some((w as u32, h as u32));
-    }
-
-    // Fallback for narrow/unusual sizes.
-    for w in 8..=px.min(max_w) {
-        if px.is_multiple_of(w) {
-            let h = px / w;
-            if h >= 4 && h <= max_h {
-                return Some((w as u32, h as u32));
-            }
-        }
-    }
-    None
+    best.map(|(_, w, h)| (w as u32, h as u32))
 }
 
 fn detect_logo_dimensions(chunk_raws: &[Vec<u8>]) -> Vec<Option<(u32, u32)>> {
@@ -496,13 +499,33 @@ fn detect_logo_dimensions(chunk_raws: &[Vec<u8>]) -> Vec<Option<(u32, u32)>> {
     for raw in chunk_raws {
         by_size.entry(raw.len()).or_default().push(raw.as_slice());
     }
-    let mut dim_cache: HashMap<usize, Option<(u32, u32)>> = HashMap::new();
-    for (sz, group) in &by_size {
-        dim_cache.insert(*sz, detect_dims_for_group(group, *sz));
+    let mut cands_by_size: HashMap<usize, Vec<(usize, usize)>> =
+        HashMap::with_capacity(by_size.len());
+    let mut group_default: HashMap<usize, Option<(u32, u32)>> =
+        HashMap::with_capacity(by_size.len());
+    for (&sz, group) in &by_size {
+        let cands = candidate_dims_for_size(sz);
+        let rep = group
+            .iter()
+            .copied()
+            .max_by_key(|d| byte_diversity(d))
+            .unwrap_or(&[]);
+        group_default.insert(sz, best_dim_for_sample(rep, &cands));
+        cands_by_size.insert(sz, cands);
     }
+
     chunk_raws
-        .iter()
-        .map(|raw| *dim_cache.get(&raw.len()).unwrap_or(&None))
+        .par_iter()
+        .map(|raw| {
+            let sz = raw.len();
+            let px = sz / 4;
+            if px >= 360 * 360 && byte_diversity(raw) > 1 {
+                let cands = &cands_by_size[&sz];
+                best_dim_for_sample(raw, cands)
+            } else {
+                group_default[&sz]
+            }
+        })
         .collect()
 }
 
