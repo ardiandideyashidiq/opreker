@@ -20,6 +20,7 @@ pub const AML_RES_MAGIC: &[u8; 8] = b"AML_RES!";
 pub const RSCE_MAGIC: &[u8; 4] = b"RSCE";
 pub const ROMFS_MAGIC: &[u8; 8] = b"-rom1fs-";
 pub const ZIP_MAGIC: &[u8; 4] = b"PK\x03\x04";
+pub const SEVENZ_MAGIC: &[u8; 6] = b"7z\xBC\xAF\x27\x1C";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,6 +42,7 @@ pub enum ImageKind {
     Splash,
     Payload,
     Zip,
+    SevenZ,
     Tar,
     TarGz,
     Pac,
@@ -76,6 +78,7 @@ impl ImageKind {
             Self::Splash => "splash",
             Self::Payload => "payload",
             Self::Zip => "zip",
+            Self::SevenZ => "7z",
             Self::Tar => "tar",
             Self::TarGz => "tar_gz",
             Self::Pac => "pac",
@@ -169,6 +172,9 @@ pub fn detect_kind(src: &ImageSource) -> Result<ImageKind> {
     }
     if magic_starts_with(&head, ZIP_MAGIC) {
         return Ok(ImageKind::Zip);
+    }
+    if magic_starts_with(&head, SEVENZ_MAGIC) {
+        return Ok(ImageKind::SevenZ);
     }
     if crate::archive::is_gzip_tar(src) {
         return Ok(ImageKind::TarGz);

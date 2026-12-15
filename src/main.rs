@@ -417,6 +417,20 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
+    /// One-shot firmware dump pipeline (archive -> sdat/payload/super -> partitions + device_info.json)
+    Dump {
+        /// Firmware archive, payload.bin, or super.img
+        input: PathBuf,
+        /// Output directory (defaults to <stem>_dump)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Resume from existing staging directory without re-extracting
+        #[arg(short, long, default_value_t = false)]
+        resume: bool,
+        /// Number of rayon worker threads
+        #[arg(short, long)]
+        jobs: Option<usize>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -710,5 +724,11 @@ fn main() -> Result<()> {
             };
             lk::run_lk_patch(&image, &opts)
         }
+        Commands::Dump {
+            input,
+            out,
+            resume,
+            jobs,
+        } => cli::dump::run_dump(&input, out.as_deref(), resume, jobs).map(|_| ()),
     }
 }

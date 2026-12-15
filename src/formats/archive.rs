@@ -154,6 +154,14 @@ pub fn inspect_tar(image_path: &Path, is_gzip: bool) -> Result<serde_json::Value
     .map_err(Into::into)
 }
 
+pub fn unpack_7z(archive_path: &Path, out_dir: &Path) -> Result<()> {
+    fs::create_dir_all(out_dir)?;
+    sevenz_rust2::decompress_file(archive_path, out_dir)
+        .map_err(|e| anyhow::anyhow!("failed to extract 7z {}: {e}", archive_path.display()))?;
+    info!(out = %out_dir.display(), "7z.unpacked");
+    Ok(())
+}
+
 pub fn unpack_tar(image_path: &Path, out_dir: &Path, is_gzip: bool) -> Result<()> {
     let (tar_end, md5_verified) = if is_gzip {
         (fs::metadata(image_path)?.len(), None)

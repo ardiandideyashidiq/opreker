@@ -114,6 +114,8 @@ pub fn run_unpack(
         crate::splash::unpack_splash(&src, &out_dir)?;
     } else if kind == ImageKind::Zip {
         crate::unzip::run_unzip(image_path, Some(&out_dir), None, false)?;
+    } else if kind == ImageKind::SevenZ {
+        crate::archive::unpack_7z(image_path, &out_dir)?;
     } else if kind == ImageKind::Tar {
         crate::archive::unpack_tar(image_path, &out_dir, false)?;
     } else if kind == ImageKind::TarGz {

@@ -149,10 +149,13 @@ pub fn run_sdat2img(
         .with_context(|| format!("failed to create {}", out_path.display()))?;
     out_file.set_len(max_end_block * BLOCK_SIZE)?;
 
-    let is_br = new_dat
+    let ext = new_dat
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("br"));
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let is_br = ext == "br";
+    let is_xz = ext == "xz";
 
     let dat_file =
         File::open(new_dat).with_context(|| format!("failed to open {}", new_dat.display()))?;
@@ -160,6 +163,11 @@ pub fn run_sdat2img(
         Box::new(brotli::Decompressor::new(
             BufReader::with_capacity(256 * 1024, dat_file),
             256 * 1024,
+        ))
+    } else if is_xz {
+        Box::new(lzma_rust2::XzReader::new(
+            BufReader::with_capacity(256 * 1024, dat_file),
+            true,
         ))
     } else {
         Box::new(BufReader::with_capacity(256 * 1024, dat_file))
