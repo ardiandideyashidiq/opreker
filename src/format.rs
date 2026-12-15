@@ -36,6 +36,8 @@ pub enum ImageKind {
     Romfs,
     Payload,
     Zip,
+    Tar,
+    TarGz,
     Raw,
 }
 
@@ -56,6 +58,8 @@ impl ImageKind {
             Self::Romfs => "romfs",
             Self::Payload => "payload",
             Self::Zip => "zip",
+            Self::Tar => "tar",
+            Self::TarGz => "tar_gz",
             Self::Raw => "raw",
         }
     }
@@ -114,6 +118,9 @@ pub fn detect_kind(src: &ImageSource) -> Result<ImageKind> {
     if magic_starts_with(&head, ZIP_MAGIC) {
         return Ok(ImageKind::Zip);
     }
+    if crate::archive::is_gzip_tar(src) {
+        return Ok(ImageKind::TarGz);
+    }
     if head.len() >= 4 && read_u32_le(&head, 0) == DTBO_MAGIC {
         return Ok(ImageKind::Dtbo);
     }
@@ -140,6 +147,10 @@ pub fn detect_kind(src: &ImageSource) -> Result<ImageKind> {
     }
     if parse_lp_metadata(src).is_ok() {
         return Ok(ImageKind::Super);
+    }
+    let tar_head = read_magic(src, 0, 512)?;
+    if crate::archive::is_tar_header(&tar_head) {
+        return Ok(ImageKind::Tar);
     }
     if src.is_sparse() {
         return Ok(ImageKind::Sparse);

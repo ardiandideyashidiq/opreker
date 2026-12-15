@@ -1,4 +1,5 @@
 mod amlogic;
+mod archive;
 mod baseline;
 mod boot;
 mod dtbo;
@@ -323,6 +324,12 @@ fn run_unpack(
         crate::rockchip::unpack_rockchip(image_path, &src, &out_dir)?;
     } else if kind == ImageKind::Romfs {
         crate::romfs::unpack_romfs(image_path, &src, &out_dir)?;
+    } else if kind == ImageKind::Zip {
+        crate::unzip::run_unzip(image_path, Some(&out_dir), None, false)?;
+    } else if kind == ImageKind::Tar {
+        crate::archive::unpack_tar(image_path, &out_dir, false)?;
+    } else if kind == ImageKind::TarGz {
+        crate::archive::unpack_tar(image_path, &out_dir, true)?;
     } else if let Ok(lp_meta) = parse_lp_metadata(&src) {
         unpack_super(image_path, &out_dir, &config_dir, &src, &lp_meta)?;
     } else {
