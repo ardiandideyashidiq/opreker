@@ -83,13 +83,18 @@ pub fn save_baseline_image_and_hash(src: &Path, dst: &Path) -> Result<(String, u
     }
 
     // 3. Fallback: in-kernel copy_file_range + parallel blake3 hash.
-    let dst_file = File::create(dst).with_context(|| format!("failed to create {}", dst.display()))?;
+    let dst_file =
+        File::create(dst).with_context(|| format!("failed to create {}", dst.display()))?;
     copy_file_range_all(&src_file, &dst_file, len)?;
     let hash = sha256_file(src)?;
     Ok((hash, len))
 }
 
-pub fn copy_file_fast_verified(src: &Path, dst: &Path, expected_sha256: Option<&str>) -> Result<()> {
+pub fn copy_file_fast_verified(
+    src: &Path,
+    dst: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<()> {
     if let Some(parent) = dst.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -143,16 +148,8 @@ fn copy_file_range_all(src: &File, dst: &File, total_len: u64) -> Result<()> {
 
     while rem > 0 {
         let chunk = rem.min(COPY_RANGE_CHUNK);
-        let n = unsafe {
-            libc::copy_file_range(
-                src_fd,
-                &mut off_in,
-                dst_fd,
-                &mut off_out,
-                chunk,
-                0,
-            )
-        };
+        let n =
+            unsafe { libc::copy_file_range(src_fd, &mut off_in, dst_fd, &mut off_out, chunk, 0) };
         if n > 0 {
             rem -= n as usize;
         } else if n == 0 {
@@ -172,13 +169,13 @@ fn copy_file_range_all(src: &File, dst: &File, total_len: u64) -> Result<()> {
                     };
                     use std::os::unix::fs::FileExt;
                     const CHUNK: usize = 4 * 1024 * 1024;
-                    mmap.par_chunks(CHUNK)
-                        .enumerate()
-                        .try_for_each(|(idx, chunk)| -> Result<()> {
+                    mmap.par_chunks(CHUNK).enumerate().try_for_each(
+                        |(idx, chunk)| -> Result<()> {
                             let off = (idx * CHUNK) as u64;
                             dst.write_all_at(chunk, off)?;
                             Ok(())
-                        })?;
+                        },
+                    )?;
                     return Ok(());
                 }
             }
@@ -209,8 +206,8 @@ fn hash_file_raw(path: &Path) -> Result<blake3::Hash> {
             .with_context(|| format!("failed to mmap-hash {}", path.display()))?;
         return Ok(hasher.finalize());
     }
-    let mut file =
-        File::open(path).with_context(|| format!("failed to open {} for hashing", path.display()))?;
+    let mut file = File::open(path)
+        .with_context(|| format!("failed to open {} for hashing", path.display()))?;
     let mut buf = [0u8; 65536];
     loop {
         let n = file.read(&mut buf)?;
@@ -223,8 +220,8 @@ fn hash_file_raw(path: &Path) -> Result<blake3::Hash> {
 }
 
 fn hash_file_raw_seq(path: &Path) -> Result<blake3::Hash> {
-    let file =
-        File::open(path).with_context(|| format!("failed to open {} for hashing", path.display()))?;
+    let file = File::open(path)
+        .with_context(|| format!("failed to open {} for hashing", path.display()))?;
     let meta = file.metadata()?;
     let mut hasher = blake3::Hasher::new();
     if meta.len() >= MMAP_HASH_THRESHOLD
@@ -271,23 +268,46 @@ fn count_dir_entries(dir: &Path) -> Result<usize> {
 
 fn quick_manifest_matches_dir(manifest_path: &Path, part_dir: &Path) -> Result<bool> {
     let entries: Vec<ManifestQuickEntry> = serde_json::from_slice(&fs::read(manifest_path)?)?;
-    let expected_non_root = entries.iter().filter(|e| !e.path.is_empty()).count();
-    if count_dir_entries(part_dir)? != expected_non_root {
-        return Ok(false);
-    }
+    let mut expected_present = 0usize;
     for m in &entries {
         if m.path.is_empty() {
             continue;
         }
-        let Ok(meta) = fs::symlink_metadata(part_dir.join(&m.path)) else {
-            return Ok(false);
-        };
-        if (m.mode & 0o170000) == 0o100000
-            && m.hardlink_target.is_none()
-            && (!meta.is_file() || meta.len() != m.size)
-        {
-            return Ok(false);
+        let meta = fs::symlink_metadata(part_dir.join(&m.path)).ok();
+        let ftype = m.mode & 0o170000;
+        match ftype {
+            0o100000 => {
+                let Some(meta) = meta else {
+                    return Ok(false);
+                };
+                if m.hardlink_target.is_none() && (!meta.is_file() || meta.len() != m.size) {
+                    return Ok(false);
+                }
+                expected_present += 1;
+            }
+            0o040000 => {
+                if !meta.is_some_and(|m| m.is_dir()) {
+                    return Ok(false);
+                }
+                expected_present += 1;
+            }
+            0o120000 => {
+                if !meta.is_some_and(|m| m.is_symlink()) {
+                    return Ok(false);
+                }
+                expected_present += 1;
+            }
+            _ => {
+                // Device/fifo/socket nodes can only be materialized when running as root;
+                // their absence on disk is not a modification.
+                if meta.is_some() {
+                    expected_present += 1;
+                }
+            }
         }
+    }
+    if count_dir_entries(part_dir)? != expected_present {
+        return Ok(false);
     }
     Ok(true)
 }

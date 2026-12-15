@@ -2,6 +2,7 @@ mod baseline;
 mod boot;
 mod dtbo;
 mod erofs;
+mod ext4;
 mod format;
 mod inspect;
 mod lp;
@@ -19,6 +20,7 @@ use crate::baseline::{
 };
 
 use crate::erofs::{ErofsVolume, FileManifestEntry};
+use crate::ext4::Ext4Volume;
 use crate::format::ImageKind;
 use crate::lp::{LpMetadata, PartitionReader, extract_partition_raw_with_hash, parse_lp_metadata};
 use crate::sparse::ImageSource;
@@ -458,20 +460,31 @@ fn unpack_super_dir(
                     .with_context(|| format!("failed to open {}", part_img.display()))?;
                 let src = ImageSource::open(&file)?;
                 let reader = PartitionReader::from_whole_image(&src);
-                let vol = match ErofsVolume::open(&reader) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        warn!(
-                            partition = %part.name,
-                            error = %err,
-                            "partition.unpack.skipped_non_erofs"
-                        );
-                        return Ok(None);
-                    }
-                };
-                info!(partition = %part.name, "partition.unpack.start");
+                let kind = crate::format::detect_kind(&src)?;
                 let part_out = out_dir.join(&part.name);
-                let manifests = vol.extract_all(&part.name, &part_out, apply_xattrs)?;
+                let manifests = if kind == ImageKind::Ext4 {
+                    let vol = Ext4Volume::open(&reader)?;
+                    fs::write(
+                        out_config_dir.join(format!("ext4_{}.json", part.name)),
+                        crate::ext4::unpack_metadata(&vol)?,
+                    )?;
+                    info!(partition = %part.name, "partition.unpack.start");
+                    vol.extract_all(&part.name, &part_out, apply_xattrs)?
+                } else {
+                    let vol = match ErofsVolume::open(&reader) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            warn!(
+                                partition = %part.name,
+                                error = %err,
+                                "partition.unpack.skipped_non_erofs"
+                            );
+                            return Ok(None);
+                        }
+                    };
+                    info!(partition = %part.name, "partition.unpack.start");
+                    vol.extract_all(&part.name, &part_out, apply_xattrs)?
+                };
                 let count = manifests.len();
                 write_partition_metadata(out_config_dir, &part.name, &manifests)?;
                 let pb = compute_partition_baseline(out_config_dir, &part_out, &part.name)?;
@@ -521,14 +534,25 @@ fn unpack_partition(
 ) -> Result<()> {
     let t_part = Instant::now();
     let reader = PartitionReader::from_whole_image(src);
-    let vol = ErofsVolume::open(&reader)?;
     let part_name = image_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("partition");
-    info!(partition = part_name, "partition.unpack.start");
+    let kind = crate::format::detect_kind(src)?;
     let part_out = out_dir.join(part_name);
-    let manifests = vol.extract_all(part_name, &part_out, apply_xattrs)?;
+    let manifests = if kind == ImageKind::Ext4 {
+        let vol = Ext4Volume::open(&reader)?;
+        fs::write(
+            config_dir.join("ext4.json"),
+            crate::ext4::unpack_metadata(&vol)?,
+        )?;
+        info!(partition = part_name, "partition.unpack.start");
+        vol.extract_all(part_name, &part_out, apply_xattrs)?
+    } else {
+        let vol = ErofsVolume::open(&reader)?;
+        info!(partition = part_name, "partition.unpack.start");
+        vol.extract_all(part_name, &part_out, apply_xattrs)?
+    };
     let count = manifests.len();
     write_partition_metadata(config_dir, part_name, &manifests)?;
     let pb = compute_partition_baseline(config_dir, &part_out, part_name)?;
