@@ -1,26 +1,29 @@
 # AGENTS.md (opreker)
 
 ## What this is
-- Single-package Rust CLI (`Cargo.toml`, edition 2024) for Android image handling: `unpack`, `repack`, `mount`, `umount`, `status` (see `src/main.rs`).
-- Core flow/modules: `src/lp.rs` (super/LP metadata), `src/sparse.rs` (mmap sparse/raw image reader), `src/erofs.rs` (EROFS read/extract), `src/baseline.rs` (lossless baseline/hash/fingerprint), `src/repack.rs` (mkfs.erofs + lpmake rebuild/passthrough), `src/mount.rs` + `src/overlay.rs` (FUSE mount with CoW delta sidecar).
+- Single-package pure-Rust CLI (`Cargo.toml`, edition 2024, binary `opreker`) for Android firmware, filesystem, and bootloader handling (`inspect`, `unpack`, `repack`, `dump`, `mount`, `umount`, `status`, `convert`, `simg2img`/`img2simg`/`split-sparse`, `merge-super`/`merge-qcom`, `sdat2img`/`img2sdat`, `pack-payload`, `resize-ext4`, `trim-raw`, `patch-fstab`, `patch-contexts`, `selinux-audit`, `te2cil`, `magisk-patch`, `ksu-patch`, `lk-patch`, `port-rom`).
+- Module layout:
+  - `src/cli/` — CLI orchestration (`unpack.rs`, `dump.rs`)
+  - `src/core/` — `baseline.rs`, `format.rs`, `inspect.rs`, `repack.rs`, `mount.rs`, `overlay.rs`
+  - `src/fs/` — pure-Rust filesystem readers/builders (`erofs`, `erofs_build`, `ext4`, `ext4_build`, `f2fs`, `f2fs_build`, `romfs`, `squashfs`)
+  - `src/formats/` — container/firmware formats (`sparse`, `lp`, `boot`, `ramdisk`, `dtbo`, `avb`, `boot_artifacts`, `payload`, `sdat`, `merge`, `logo`, `splash`, `amlogic`, `rockchip`, `kdz`, `pac`, `ofp`, `ozip`, `vendor_fmt`, `archive`, `unzip`)
+  - `src/patch/` — ROM/bootloader patchers (`magisk`, `kernelsu`, `lk`, `fstab`, `selinux`, `port`)
+  - `src/util/` — shared primitives (`posix`, `temp::TempDir`, `zip_util`, `progress`)
 
 ## Commands
 - Build/check: `cargo check` | `cargo build` | `cargo build --release`
-- Run CLI: `cargo run -- <unpack|repack|mount|umount|status> ...` (binary name: `opreker`)
-- Format/lint (no repo config beyond Cargo defaults): `cargo fmt` | `cargo clippy --all-targets --all-features -D warnings`
-- Tests (integration, invoke built binary): `cargo test` (all) | `cargo test --test lossless_repack` | `cargo test --test mount_repack`
-- Single test: `cargo test --test lossless_repack single_erofs_unpack_repack_lossless_and_detects_edits -- --nocapture`
+- Format/lint: `rustfmt --edition 2024 <files>` | `cargo clippy --all-targets --all-features -D warnings`
+- Tests: `cargo test --release` (73 tests across 5 suites)
 
-## Runtime/tooling dependencies (not vendored)
-- `repack`/rebuild needs external `mkfs.erofs` and `lpmake` on `PATH` (`src/repack.rs`); integration tests also require them.
-- `mount` uses FUSE (`fuser` crate); `umount` shells out to `fusermount3`/`fusermount`. Mount defaults to daemonized mode; use `-f/--foreground` for debugging.
-- CLI logging is `tracing` via `RUST_LOG` (default `info`).
+## Runtime/tooling dependencies
+- Core `unpack`/`repack`/`convert`/`patch` paths are **pure Rust** (no external `mkfs.erofs`, `lpmake`, `simg2img`, `magiskboot`, `avbtool`, or `dtc` required at runtime).
+- `mount` uses FUSE (`fuser`); `umount` shells out to `fusermount3`/`fusermount`.
+- Integration test fixtures in `tests/lossless_repack.rs`, `tests/mount_repack.rs`, and `tests/ext4_format.rs` still invoke `mkfs.erofs`/`lpmake`/`mke2fs` to generate reference fixtures.
 
-## Repo-specific behavior / invariants
-- Lossless repack is intentional: unchanged content must passthrough as identical bytes/SHA-256 when baseline/config match (`config/baseline.json`, `config/.baseline.img`, per-partition manifest/fs_config/file_contexts hashes). Do not break this path casually.
-- `baseline::sha256_file`/`*_sha256` fields are BLAKE3-based hashes despite the name; keep semantics compatible with existing metadata (field names are serialized).
-- Super-image unpack (`unpack` on LP/super) extracts partition `.img` files and `config/super_layout.json`; it does NOT unpack EROFS partition contents. To edit a partition from super: unpack partition image separately, edit, repack partition image, then repack super dir.
-- Single-partition EROFS unpack extracts filesystem contents under `<out>/<partition>/` plus config (`*_manifest.json`, `*_fs_config`, `*_file_contexts`, baseline).
-- Mount overlay state lives next to mountpoint as `.opreker_<mountpoint-name>/` (`state.json`, `meta.json`, `delta/`); `umount` keeps it, `umount --discard` removes it, `status` reads it. `repack <mountpoint>` works by detecting this state dir when unpack config is absent.
-- `--jobs` sets the Rayon global thread pool; only one global pool init per process (CLI does this once per command).
-- `tmp/` and `target/` may exist locally (both gitignored). Avoid committing local image artifacts/temp outputs.
+## Repo-specific invariants & conventions
+- **Lossless repack**: unchanged content must passthrough as identical bytes/SHA-256 (`config/baseline.json`, `config/.baseline.img`, per-partition hashes). `baseline::sha256_file` / `*_sha256` fields use BLAKE3—keep serialized field names compatible.
+- **Boot/vendor_boot unpack**: auto-extracts ramdisk cpio (`ramdisk/`), DTB/DTBO (`dtb/entry_*.dtb` + `.dts`), `boot/ikconfig`, and `boot/avb.txt` by default (`--no-deep` to skip). `cpio_dir_fingerprint` tracks both manifest entries and newly added files.
+- **Memory & temp-dir hygiene**: always use `crate::util::temp::TempDir` (RAII + atomic counter, never PID-only temp dirs) and O(1) streaming (`ImageSource::copy_range_to`, `BufWriter`) for multi-GB image operations.
+- **Commits**: commit distinct features in sequence using a 5W1H commit message (`What / Why / Where / When / Who / How`).
+- `--jobs` initializes the global Rayon pool once per process (do not pass `Some(n)` inside unit tests).
+- `tmp/` and `target/` are gitignored; never commit local firmware artifacts.
