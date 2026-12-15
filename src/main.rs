@@ -13,6 +13,7 @@ mod inspect;
 mod kdz;
 mod logo;
 mod lp;
+mod magisk;
 mod merge;
 mod mount;
 mod ofp;
@@ -211,6 +212,32 @@ enum Commands {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
+    /// Patch a boot/vendor_boot image with Magisk binaries from a Magisk APK (pure Rust)
+    MagiskPatch {
+        /// Path to boot.img (or vendor_boot.img / init_boot.img)
+        boot: PathBuf,
+        /// Path to Magisk APK (.apk)
+        #[arg(long)]
+        apk: PathBuf,
+        /// Output patched image path (defaults to <boot_stem>_magisk_patched.img)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Target ABI inside APK (arm64-v8a, armeabi-v7a, x86, x86_64)
+        #[arg(long, default_value = "arm64-v8a")]
+        arch: String,
+        /// Disable 64-bit magisk64 injection
+        #[arg(long, default_value_t = false)]
+        no_64bit: bool,
+        /// Keep dm-verity/AVB flags in ramdisk fstab
+        #[arg(long, default_value_t = false)]
+        keep_verity: bool,
+        /// Keep forced encryption flags in ramdisk fstab
+        #[arg(long, default_value_t = false)]
+        keep_force_encrypt: bool,
+        /// Patch in recovery mode (RECOVERYMODE=true)
+        #[arg(long, default_value_t = false)]
+        recovery_mode: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -323,6 +350,25 @@ fn main() -> Result<()> {
             partition,
             out,
         } => merge::run_merge_qcom(&xml, &partition, out.as_deref()).map(|_| ()),
+        Commands::MagiskPatch {
+            boot,
+            apk,
+            out,
+            arch,
+            no_64bit,
+            keep_verity,
+            keep_force_encrypt,
+            recovery_mode,
+        } => {
+            let opts = magisk::MagiskPatchOptions {
+                arch,
+                is_64bit: !no_64bit,
+                keep_verity,
+                keep_force_encrypt,
+                recovery_mode,
+            };
+            magisk::run_magisk_patch(&boot, &apk, out.as_deref(), &opts).map(|_| ())
+        }
     }
 }
 
