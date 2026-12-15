@@ -7,12 +7,12 @@ mod repack;
 mod sparse;
 
 use crate::baseline::{
-    BaselineMetadata, PartitionBaseline, compute_partition_baseline,
-    compute_partition_image_baseline, save_baseline_image_and_hash, sha256_file,
+    BaselineMetadata, PartitionBaseline, compute_partition_baseline, save_baseline_image_and_hash,
+    sha256_file,
 };
 
 use crate::erofs::{ErofsVolume, FileManifestEntry};
-use crate::lp::{LpMetadata, PartitionReader, extract_partition_raw, parse_lp_metadata};
+use crate::lp::{LpMetadata, PartitionReader, extract_partition_raw_with_hash, parse_lp_metadata};
 use crate::sparse::ImageSource;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -268,8 +268,16 @@ fn unpack_super(
                         out = %part_img_path.display(),
                         "partition.extract.start"
                     );
-                    extract_partition_raw(src, part, &part_img_path)?;
-                    let pb = compute_partition_image_baseline(&part_img_path, &part.name)?;
+                    let image_hash = extract_partition_raw_with_hash(src, part, &part_img_path)?;
+                    let pb = PartitionBaseline {
+                        name: part.name.clone(),
+                        dir_fingerprint: String::new(),
+                        manifest_sha256: String::new(),
+                        fs_config_sha256: String::new(),
+                        file_contexts_sha256: String::new(),
+                        image_sha256: Some(image_hash),
+                        image_size: Some(part.size_bytes),
+                    };
                     info!(
                         partition = %part.name,
                         size_mb = part.size_bytes / (1024 * 1024),

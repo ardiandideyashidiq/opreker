@@ -3,7 +3,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
 
 const LP_PARTITION_RESERVED_BYTES: u64 = 4096;
@@ -333,16 +333,41 @@ impl<'a> PartitionReader<'a> {
 
 /// Extract a dynamic partition's raw image bytes from `src` to `out_path`.
 pub fn extract_partition_raw(src: &ImageSource, part: &LpPartition, out_path: &Path) -> Result<()> {
+    extract_partition_raw_inner(src, part, out_path, false)?;
+    Ok(())
+}
+
+/// Extract a dynamic partition's raw image bytes from `src` to `out_path`, returning its BLAKE3 hex hash.
+pub fn extract_partition_raw_with_hash(
+    src: &ImageSource,
+    part: &LpPartition,
+    out_path: &Path,
+) -> Result<String> {
+    let hash = extract_partition_raw_inner(src, part, out_path, true)?;
+    Ok(hash.unwrap_or_default())
+}
+
+fn extract_partition_raw_inner(
+    src: &ImageSource,
+    part: &LpPartition,
+    out_path: &Path,
+    compute_hash: bool,
+) -> Result<Option<String>> {
+    const CHUNK_SIZE: usize = 4 * 1024 * 1024;
     let reader = PartitionReader::from_partition(src, part);
-    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, File::create(out_path)?);
-    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut file = File::create(out_path)?;
+    let mut scratch = Vec::new();
+    let mut hasher = compute_hash.then(blake3::Hasher::new);
     let mut offset = 0u64;
     while offset < part.size_bytes {
-        let chunk = ((part.size_bytes - offset) as usize).min(buf.len());
-        reader.read_at(offset, &mut buf[..chunk])?;
-        writer.write_all(&buf[..chunk])?;
+        let chunk = ((part.size_bytes - offset) as usize).min(CHUNK_SIZE);
+        let slice = reader.read_slice(offset, chunk, &mut scratch)?;
+        if let Some(ref mut h) = hasher {
+            h.update(&slice);
+        }
+        file.write_all(&slice)?;
         offset += chunk as u64;
     }
-    writer.flush()?;
-    Ok(())
+    file.flush()?;
+    Ok(hasher.map(|h| h.finalize().to_hex().to_string()))
 }

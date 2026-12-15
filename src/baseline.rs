@@ -134,23 +134,6 @@ fn copy_file_range_all(src: &File, dst: &File, total_len: u64) -> Result<()> {
     if total_len == 0 {
         return Ok(());
     }
-    if total_len >= 16 * 1024 * 1024 {
-        // SAFETY: `src` is opened read-only and not mutated during repack.
-        if let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(src) } {
-            dst.set_len(total_len)?;
-            let _ = unsafe { libc::posix_fallocate(dst.as_raw_fd(), 0, total_len as libc::off_t) };
-            use std::os::unix::fs::FileExt;
-            const CHUNK: usize = 4 * 1024 * 1024;
-            mmap.par_chunks(CHUNK)
-                .enumerate()
-                .try_for_each(|(idx, chunk)| -> Result<()> {
-                    let off = (idx * CHUNK) as u64;
-                    dst.write_all_at(chunk, off)?;
-                    Ok(())
-                })?;
-            return Ok(());
-        }
-    }
 
     let src_fd = src.as_raw_fd();
     let dst_fd = dst.as_raw_fd();
@@ -178,6 +161,26 @@ fn copy_file_range_all(src: &File, dst: &File, total_len: u64) -> Result<()> {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
+            }
+            if rem >= 16 * 1024 * 1024 && off_in == 0 {
+                // Fallback to parallel mmap + write_all_at if copy_file_range is unsupported.
+                // SAFETY: `src` is opened read-only and not mutated during repack.
+                if let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(src) } {
+                    dst.set_len(total_len)?;
+                    let _ = unsafe {
+                        libc::posix_fallocate(dst.as_raw_fd(), 0, total_len as libc::off_t)
+                    };
+                    use std::os::unix::fs::FileExt;
+                    const CHUNK: usize = 4 * 1024 * 1024;
+                    mmap.par_chunks(CHUNK)
+                        .enumerate()
+                        .try_for_each(|(idx, chunk)| -> Result<()> {
+                            let off = (idx * CHUNK) as u64;
+                            dst.write_all_at(chunk, off)?;
+                            Ok(())
+                        })?;
+                    return Ok(());
+                }
             }
             let mut s = src.try_clone()?;
             let mut d = dst.try_clone()?;
@@ -246,25 +249,6 @@ pub fn compute_partition_baseline(
         file_contexts_sha256: file_contexts_sha256?,
         image_sha256: None,
         image_size: None,
-    })
-}
-
-pub fn compute_partition_image_baseline(
-    part_img_path: &Path,
-    part_name: &str,
-) -> Result<PartitionBaseline> {
-    let image_size = fs::metadata(part_img_path)
-        .with_context(|| format!("failed to stat {}", part_img_path.display()))?
-        .len();
-    let image_hash = sha256_file(part_img_path)?;
-    Ok(PartitionBaseline {
-        name: part_name.to_string(),
-        dir_fingerprint: String::new(),
-        manifest_sha256: String::new(),
-        fs_config_sha256: String::new(),
-        file_contexts_sha256: String::new(),
-        image_sha256: Some(image_hash),
-        image_size: Some(image_size),
     })
 }
 

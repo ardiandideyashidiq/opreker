@@ -1307,6 +1307,15 @@ impl<'a> ErofsVolume<'a> {
         Ok(out)
     }
 
+    /// Reads the full uncompressed contents of a regular file or symlink by NID into reusable buffers.
+    pub fn read_file_by_nid_into(&self, nid: u64, out: &mut Vec<u8>, scratch: &mut Vec<u8>, comp_scratch: &mut Vec<u8>, decomp_scratch: &mut Vec<u8>) -> Result<()> {
+        if decomp_scratch.len() < 65536 {
+            decomp_scratch.resize(65536, 0);
+        }
+        let inode = self.read_inode(nid, scratch)?;
+        self.read_inode_data(&inode, out, scratch, comp_scratch, decomp_scratch)
+    }
+
     /// Reads xattrs for an inode by NID.
     pub fn read_xattrs_by_nid(&self, nid: u64) -> Result<Vec<XattrEntry>> {
         let mut scratch = Vec::with_capacity(256);

@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -249,22 +249,15 @@ pub fn run_repack(
         }
     }
 
-    let baseline_open: Option<(File, LpMetadata)> = if let Some((_, ref path)) = baseline_ctx {
+    let baseline_open: Option<(File, ImageSource, LpMetadata)> = if let Some((_, ref path)) = baseline_ctx {
         if !unmodified_parts.is_empty() {
             let f = File::open(path)?;
             let src = ImageSource::open(&f)?;
             let orig_lp = crate::lp::parse_lp_metadata(&src)?;
-            drop(src);
-            Some((f, orig_lp))
+            Some((f, src, orig_lp))
         } else {
             None
         }
-    } else {
-        None
-    };
-
-    let baseline_src_opt = if let Some((ref f, _)) = baseline_open {
-        Some(ImageSource::open(f)?)
     } else {
         None
     };
@@ -295,7 +288,7 @@ pub fn run_repack(
                     );
                     return Ok((part.name.clone(), unpacked_part_img, img_size));
                 }
-                if let (Some(src), Some((_, orig_lp))) = (&baseline_src_opt, &baseline_open)
+                if let Some((_, ref src, ref orig_lp)) = baseline_open
                     && let Some(orig_part) = orig_lp.partitions.iter().find(|p| p.name == part.name)
                 {
                     info!(
@@ -421,7 +414,7 @@ fn build_erofs_from_manifest(
 
     let write_res = (|| -> Result<()> {
         let mut writer = BufWriter::with_capacity(1024 * 1024, stdin);
-        let mut copy_buf = vec![0u8; 256 * 1024];
+        let mut tar_scratch = TarScratch::new();
         let mut seen_paths = HashSet::with_capacity(manifests.len());
 
         // Emit directories before files, sorted by path.
@@ -433,22 +426,22 @@ fn build_erofs_from_manifest(
                     part_dir,
                     m,
                     ".",
-                    &mut copy_buf,
+                    &mut tar_scratch,
                 )?;
                 seen_paths.insert(String::new());
                 continue;
             }
             let full_path = part_dir.join(&m.path);
-            if !full_path.exists() && full_path.symlink_metadata().is_err() {
+            if full_path.symlink_metadata().is_err() {
                 warn!(partition = part_name, path = %m.path, "repack.entry.missing_on_disk");
                 continue;
             }
-            write_manifest_entry(&mut writer, part_dir, m, &m.path, &mut copy_buf)?;
+            write_manifest_entry(&mut writer, part_dir, m, &m.path, &mut tar_scratch)?;
             seen_paths.insert(m.path.clone());
         }
 
         // Also include any user-added files on disk that were not in manifest.json.
-        walk_new_entries(part_dir, part_dir, &seen_paths, &mut writer, &mut copy_buf)?;
+        walk_new_entries(part_dir, part_dir, &seen_paths, &mut writer, &mut tar_scratch)?;
 
         // Two 512-byte zero blocks terminate a tar stream.
         writer.write_all(&[0u8; 1024])?;
@@ -470,7 +463,7 @@ fn walk_new_entries<W: Write>(
     dir: &Path,
     seen: &HashSet<String>,
     writer: &mut W,
-    copy_buf: &mut [u8],
+    tar_scratch: &mut TarScratch,
 ) -> Result<()> {
     let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
@@ -511,19 +504,37 @@ fn walk_new_entries<W: Write>(
                 capabilities_hex: None,
                 xattrs: Vec::new(),
             };
-            write_manifest_entry(writer, root, &synthetic, &rel, copy_buf)?;
+            write_manifest_entry(writer, root, &synthetic, &rel, tar_scratch)?;
         }
         if meta.is_dir() {
-            walk_new_entries(root, &path, seen, writer, copy_buf)?;
+            walk_new_entries(root, &path, seen, writer, tar_scratch)?;
         }
     }
     Ok(())
 }
 
-enum TarPayload {
+struct TarScratch {
+    copy_buf: Vec<u8>,
+    pax_blob: Vec<u8>,
+    hex_buf: Vec<u8>,
+    pax_name_buf: [u8; 100],
+}
+
+impl TarScratch {
+    fn new() -> Self {
+        Self {
+            copy_buf: vec![0u8; 256 * 1024],
+            pax_blob: Vec::with_capacity(1024),
+            hex_buf: Vec::with_capacity(256),
+            pax_name_buf: [0u8; 100],
+        }
+    }
+}
+
+enum TarPayload<'a> {
     None,
-    File(BufReader<File>, u64),
-    Bytes(Vec<u8>),
+    File(File, u64),
+    Bytes(&'a [u8]),
 }
 
 fn write_manifest_entry<W: Write>(
@@ -531,7 +542,7 @@ fn write_manifest_entry<W: Write>(
     part_dir: &Path,
     m: &FileManifestEntry,
     tar_path: &str,
-    copy_buf: &mut [u8],
+    tar_scratch: &mut TarScratch,
 ) -> Result<()> {
     let ftype = m.mode & S_IFMT;
     let payload = if m.hardlink_target.is_some()
@@ -543,26 +554,20 @@ fn write_manifest_entry<W: Write>(
         let file = File::open(&full_path)
             .with_context(|| format!("failed to open {}", full_path.display()))?;
         let len = file.metadata()?.len();
-        TarPayload::File(BufReader::with_capacity(256 * 1024, file), len)
+        TarPayload::File(file, len)
     };
-    write_tar_entry(writer, m, tar_path, payload, copy_buf)
+    write_tar_entry(writer, m, tar_path, payload, tar_scratch)
 }
 
 fn write_tar_entry<W: Write>(
     writer: &mut W,
     m: &FileManifestEntry,
     tar_path: &str,
-    mut payload: TarPayload,
-    copy_buf: &mut [u8],
+    mut payload: TarPayload<'_>,
+    tar_scratch: &mut TarScratch,
 ) -> Result<()> {
     let ftype = m.mode & S_IFMT;
     let perm = (m.mode & 0o7777) as u32;
-    let mut pax_records: Vec<(String, Vec<u8>)> = Vec::new();
-
-    for x in &m.xattrs {
-        let raw = decode_hex(&x.value_hex)?;
-        pax_records.push((format!("SCHILY.xattr.{}", x.name), raw));
-    }
 
     let (typeflag, linkname, actual_size) = if let Some(hl) = &m.hardlink_target {
         (b'1', hl.as_str(), 0u64)
@@ -585,31 +590,51 @@ fn write_tar_entry<W: Write>(
         }
     };
 
-    if tar_path.len() > 100 {
-        pax_records.push(("path".to_string(), tar_path.as_bytes().to_vec()));
-    }
-    if linkname.len() > 100 {
-        pax_records.push(("linkpath".to_string(), linkname.as_bytes().to_vec()));
-    }
-    if actual_size > 0o777_7777_7777 {
-        pax_records.push(("size".to_string(), actual_size.to_string().into_bytes()));
-    }
-    if m.uid > 0o777_7777 {
-        pax_records.push(("uid".to_string(), m.uid.to_string().into_bytes()));
-    }
-    if m.gid > 0o777_7777 {
-        pax_records.push(("gid".to_string(), m.gid.to_string().into_bytes()));
+    let pax_blob = &mut tar_scratch.pax_blob;
+    pax_blob.clear();
+
+    for x in &m.xattrs {
+        if !x.raw_value.is_empty() {
+            append_pax_kv(pax_blob, "SCHILY.xattr.", &x.name, &x.raw_value);
+        } else {
+            decode_hex_into(&x.value_hex, &mut tar_scratch.hex_buf)?;
+            append_pax_kv(pax_blob, "SCHILY.xattr.", &x.name, &tar_scratch.hex_buf);
+        }
     }
 
-    if !pax_records.is_empty() {
-        let mut pax_blob = Vec::new();
-        for (k, v) in &pax_records {
-            append_pax_record(&mut pax_blob, k, v);
-        }
-        let pax_name = format!("PaxHeaders/{}", tar_path.rsplit('/').next().unwrap_or("x"));
+    if tar_path.len() > 100 {
+        append_pax_kv(pax_blob, "", "path", tar_path.as_bytes());
+    }
+    if linkname.len() > 100 {
+        append_pax_kv(pax_blob, "", "linkpath", linkname.as_bytes());
+    }
+    if actual_size > 0o777_7777_7777 {
+        let mut num_buf = [0u8; 24];
+        let num_bytes = format_u64_decimal(actual_size, &mut num_buf);
+        append_pax_kv(pax_blob, "", "size", num_bytes);
+    }
+    if m.uid > 0o777_7777 {
+        let mut num_buf = [0u8; 24];
+        let num_bytes = format_u64_decimal(m.uid as u64, &mut num_buf);
+        append_pax_kv(pax_blob, "", "uid", num_bytes);
+    }
+    if m.gid > 0o777_7777 {
+        let mut num_buf = [0u8; 24];
+        let num_bytes = format_u64_decimal(m.gid as u64, &mut num_buf);
+        append_pax_kv(pax_blob, "", "gid", num_bytes);
+    }
+
+    if !pax_blob.is_empty() {
+        let base = tar_path.rsplit('/').next().unwrap_or("x");
+        const PREFIX: &[u8] = b"PaxHeaders/";
+        let n_len = (PREFIX.len() + base.len()).min(100);
+        tar_scratch.pax_name_buf[..PREFIX.len()].copy_from_slice(PREFIX);
+        let base_copy = n_len - PREFIX.len();
+        tar_scratch.pax_name_buf[PREFIX.len()..n_len].copy_from_slice(&base.as_bytes()[..base_copy]);
+        let pax_name = std::str::from_utf8(&tar_scratch.pax_name_buf[..n_len]).unwrap_or("PaxHeaders/x");
         write_ustar_header(
             writer,
-            &pax_name,
+            pax_name,
             0o644,
             0,
             0,
@@ -620,7 +645,7 @@ fn write_tar_entry<W: Write>(
             0,
             0,
         )?;
-        writer.write_all(&pax_blob)?;
+        writer.write_all(pax_blob)?;
         let pad = (512 - (pax_blob.len() % 512)) % 512;
         if pad > 0 {
             writer.write_all(&[0u8; 512][..pad])?;
@@ -651,11 +676,11 @@ fn write_tar_entry<W: Write>(
         TarPayload::File(reader, _) => {
             let mut rem = actual_size;
             while rem > 0 {
-                let n = reader.read(copy_buf)?;
+                let n = reader.read(&mut tar_scratch.copy_buf)?;
                 if n == 0 {
                     break;
                 }
-                writer.write_all(&copy_buf[..n])?;
+                writer.write_all(&tar_scratch.copy_buf[..n])?;
                 rem -= n as u64;
             }
             let pad = ((512 - (actual_size % 512)) % 512) as usize;
@@ -696,11 +721,11 @@ fn write_ustar_header<W: Write>(
     let copy_name = name_bytes.len().min(100);
     hdr[..copy_name].copy_from_slice(&name_bytes[..copy_name]);
 
-    write_octal(&mut hdr[100..108], mode as u64);
-    write_octal(&mut hdr[108..116], uid.min(0o777_7777) as u64);
-    write_octal(&mut hdr[116..124], gid.min(0o777_7777) as u64);
-    write_octal_12(&mut hdr[124..136], size.min(0o777_7777_7777));
-    write_octal_12(&mut hdr[136..148], mtime);
+    write_octal_slice(&mut hdr[100..108], mode as u64);
+    write_octal_slice(&mut hdr[108..116], uid.min(0o777_7777) as u64);
+    write_octal_slice(&mut hdr[116..124], gid.min(0o777_7777) as u64);
+    write_octal_slice(&mut hdr[124..136], size.min(0o777_7777_7777));
+    write_octal_slice(&mut hdr[136..148], mtime);
 
     hdr[148..156].fill(b' ');
     hdr[156] = typeflag;
@@ -712,37 +737,70 @@ fn write_ustar_header<W: Write>(
     hdr[257..263].copy_from_slice(b"ustar\0");
     hdr[263..265].copy_from_slice(b"00");
 
-    write_octal(&mut hdr[329..337], devmajor as u64);
-    write_octal(&mut hdr[337..345], devminor as u64);
+    write_octal_slice(&mut hdr[329..337], devmajor as u64);
+    write_octal_slice(&mut hdr[337..345], devminor as u64);
 
     let csum: u32 = hdr.iter().map(|&b| b as u32).sum();
-    let csum_str = format!("{csum:06o}\0 ");
-    hdr[148..156].copy_from_slice(csum_str.as_bytes());
+    write_octal_slice(&mut hdr[148..155], csum as u64);
+    hdr[155] = b' ';
 
     writer.write_all(&hdr)?;
     Ok(())
 }
 
-fn write_octal(dst: &mut [u8], val: u64) {
-    let s = format!("{val:0width$o}\0", width = dst.len() - 1);
-    dst.copy_from_slice(s.as_bytes());
+#[inline]
+fn write_octal_slice(dst: &mut [u8], mut val: u64) {
+    let len = dst.len();
+    dst[len - 1] = 0;
+    for b in dst[..len - 1].iter_mut().rev() {
+        *b = b'0' + ((val & 7) as u8);
+        val >>= 3;
+    }
 }
 
-fn write_octal_12(dst: &mut [u8], val: u64) {
-    let s = format!("{val:011o}\0");
-    dst.copy_from_slice(s.as_bytes());
+#[inline]
+fn format_u64_decimal(mut val: u64, buf: &mut [u8; 24]) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + ((val % 10) as u8);
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    &buf[i..]
 }
 
-fn append_pax_record(out: &mut Vec<u8>, key: &str, value: &[u8]) {
-    // Format: "<len> <key>=<value>\n"
-    let base_len = 1 + key.len() + 1 + value.len() + 1;
+#[inline]
+fn decimal_digits(n: usize) -> usize {
+    if n < 10 {
+        1
+    } else if n < 100 {
+        2
+    } else if n < 1000 {
+        3
+    } else if n < 10000 {
+        4
+    } else {
+        n.ilog10() as usize + 1
+    }
+}
+
+fn append_pax_kv(out: &mut Vec<u8>, key_prefix: &str, key: &str, value: &[u8]) {
+    // Format: "<len> <key_prefix><key>=<value>\n"
+    let base_len = 1 + key_prefix.len() + key.len() + 1 + value.len() + 1;
     let mut digits = 1usize;
     loop {
         let total = digits + base_len;
-        let actual_digits = total.to_string().len();
+        let actual_digits = decimal_digits(total);
         if actual_digits == digits {
-            use std::io::Write as _;
-            let _ = write!(out, "{total} {key}=");
+            let mut num_buf = [0u8; 24];
+            out.extend_from_slice(format_u64_decimal(total as u64, &mut num_buf));
+            out.push(b' ');
+            out.extend_from_slice(key_prefix.as_bytes());
+            out.extend_from_slice(key.as_bytes());
+            out.push(b'=');
             out.extend_from_slice(value);
             out.push(b'\n');
             break;
@@ -751,18 +809,19 @@ fn append_pax_record(out: &mut Vec<u8>, key: &str, value: &[u8]) {
     }
 }
 
-fn decode_hex(hex: &str) -> Result<Vec<u8>> {
+fn decode_hex_into(hex: &str, out: &mut Vec<u8>) -> Result<()> {
     if !hex.len().is_multiple_of(2) {
         bail!("invalid hex string length {}", hex.len());
     }
+    out.clear();
+    out.reserve(hex.len() / 2);
     let bytes = hex.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
     for &[hi_b, lo_b] in bytes.as_chunks::<2>().0 {
         let hi = hex_val(hi_b)?;
         let lo = hex_val(lo_b)?;
         out.push((hi << 4) | lo);
     }
-    Ok(out)
+    Ok(())
 }
 
 fn hex_val(b: u8) -> Result<u8> {
@@ -1081,11 +1140,18 @@ fn build_erofs_from_overlay(
 
     let write_res = (|| -> Result<()> {
         let mut writer = BufWriter::with_capacity(1024 * 1024, stdin);
-        let mut copy_buf = vec![0u8; 256 * 1024];
+        let mut tar_scratch = TarScratch::new();
         let mut seen_paths = HashSet::with_capacity(manifests.len());
+        let has_delta_dir = part_delta.is_dir();
+        let has_overrides = !delta_meta.overrides.is_empty();
+        let mut erofs_out = Vec::with_capacity(64 * 1024);
+        let mut erofs_scratch = Vec::with_capacity(256);
+        let mut erofs_comp = Vec::with_capacity(8192);
+        let mut erofs_decomp = vec![0u8; 65536];
+        let mut key_buf = String::with_capacity(128);
 
         for orig_m in &manifests {
-            if !orig_m.path.is_empty() && is_hidden_in_backing(part_delta, &orig_m.path) {
+            if has_delta_dir && !orig_m.path.is_empty() && is_hidden_in_backing(part_delta, &orig_m.path) {
                 continue;
             }
 
@@ -1094,71 +1160,107 @@ fn build_erofs_from_overlay(
             } else {
                 orig_m.path.as_str()
             };
-            let delta_entry = if orig_m.path.is_empty() {
-                part_delta.to_path_buf()
+
+            let ov = if has_overrides {
+                key_buf.clear();
+                key_buf.push_str(part_name);
+                if !orig_m.path.is_empty() {
+                    key_buf.push('/');
+                    key_buf.push_str(&orig_m.path);
+                }
+                delta_meta.overrides.get(key_buf.as_str())
             } else {
-                part_delta.join(&orig_m.path)
+                None
             };
 
-            let mut m = orig_m.clone();
-            if let Some(ov) = delta_meta.overrides.get(&DeltaMetadata::key(part_name, &m.path)) {
-                if let Some(mode) = ov.mode {
-                    m.mode = (m.mode & S_IFMT) | (mode & 0o7777);
-                }
-                if let Some(uid) = ov.uid {
-                    m.uid = uid;
-                }
-                if let Some(gid) = ov.gid {
-                    m.gid = gid;
-                }
-                apply_xattr_overrides(&mut m.xattrs, ov);
-            }
+            let delta_md = if has_delta_dir && !orig_m.path.is_empty() {
+                fs::symlink_metadata(part_delta.join(&orig_m.path)).ok()
+            } else {
+                None
+            };
 
-            if !orig_m.path.is_empty() && delta_entry.symlink_metadata().is_ok() {
-                let md = fs::symlink_metadata(&delta_entry)?;
-                m.hardlink_target = None;
-                m.mtime = md.mtime().max(0) as u64;
-                m.mtime_nsec = md.mtime_nsec().max(0) as u32;
+            let needs_clone = ov.is_some()
+                || delta_md.is_some()
+                || orig_m
+                    .hardlink_target
+                    .as_ref()
+                    .is_some_and(|hl| !seen_paths.contains(hl));
+
+            let mut override_entry: Option<FileManifestEntry> = None;
+            let m: &FileManifestEntry = if needs_clone {
+                let mut cloned = orig_m.clone();
+                if let Some(ov) = ov {
+                    if let Some(mode) = ov.mode {
+                        cloned.mode = (cloned.mode & S_IFMT) | (mode & 0o7777);
+                    }
+                    if let Some(uid) = ov.uid {
+                        cloned.uid = uid;
+                    }
+                    if let Some(gid) = ov.gid {
+                        cloned.gid = gid;
+                    }
+                    apply_xattr_overrides(&mut cloned.xattrs, ov);
+                }
+                if let Some(ref hl) = cloned.hardlink_target
+                    && !seen_paths.contains(hl)
+                {
+                    cloned.hardlink_target = None;
+                }
+                override_entry = Some(cloned);
+                override_entry.as_mut().unwrap()
+            } else {
+                orig_m
+            };
+
+            if let Some(md) = delta_md {
+                let m_mut = override_entry.as_mut().unwrap();
+                let delta_entry = part_delta.join(&orig_m.path);
+                m_mut.hardlink_target = None;
+                m_mut.mtime = md.mtime().max(0) as u64;
+                m_mut.mtime_nsec = md.mtime_nsec().max(0) as u32;
                 if md.is_dir() {
-                    m.mode = S_IFDIR | (m.mode & 0o7777);
-                    write_tar_entry(&mut writer, &m, tar_path, TarPayload::None, &mut copy_buf)?;
+                    m_mut.mode = S_IFDIR | (m_mut.mode & 0o7777);
+                    write_tar_entry(&mut writer, m_mut, tar_path, TarPayload::None, &mut tar_scratch)?;
                 } else if md.is_symlink() {
-                    m.mode = S_IFLNK | 0o777;
-                    m.symlink_target = Some(fs::read_link(&delta_entry)?.to_string_lossy().into_owned());
-                    write_tar_entry(&mut writer, &m, tar_path, TarPayload::None, &mut copy_buf)?;
+                    m_mut.mode = S_IFLNK | 0o777;
+                    m_mut.symlink_target = Some(fs::read_link(&delta_entry)?.to_string_lossy().into_owned());
+                    write_tar_entry(&mut writer, m_mut, tar_path, TarPayload::None, &mut tar_scratch)?;
                 } else {
-                    m.mode = S_IFREG | (m.mode & 0o7777);
-                    m.size = md.len();
+                    m_mut.mode = S_IFREG | (m_mut.mode & 0o7777);
+                    m_mut.size = md.len();
                     let f = File::open(&delta_entry)?;
                     write_tar_entry(
                         &mut writer,
-                        &m,
+                        m_mut,
                         tar_path,
-                        TarPayload::File(BufReader::with_capacity(256 * 1024, f), md.len()),
-                        &mut copy_buf,
+                        TarPayload::File(f, md.len()),
+                        &mut tar_scratch,
                     )?;
                 }
             } else {
-                if let Some(ref hl) = m.hardlink_target
-                    && !seen_paths.contains(hl)
-                {
-                    m.hardlink_target = None;
-                }
                 let ftype = m.mode & S_IFMT;
                 let payload = if m.hardlink_target.is_some()
                     || matches!(ftype, S_IFDIR | S_IFLNK | S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK)
                 {
                     TarPayload::None
                 } else {
-                    TarPayload::Bytes(vol.read_file_by_nid(m.nid)?)
+                    erofs_out.clear();
+                    vol.read_file_by_nid_into(
+                        m.nid,
+                        &mut erofs_out,
+                        &mut erofs_scratch,
+                        &mut erofs_comp,
+                        &mut erofs_decomp,
+                    )?;
+                    TarPayload::Bytes(&erofs_out)
                 };
-                write_tar_entry(&mut writer, &m, tar_path, payload, &mut copy_buf)?;
+                write_tar_entry(&mut writer, m, tar_path, payload, &mut tar_scratch)?;
             }
 
             seen_paths.insert(orig_m.path.clone());
         }
 
-        if part_delta.is_dir() {
+        if has_delta_dir {
             walk_delta_new_entries(
                 part_name,
                 part_delta,
@@ -1167,7 +1269,7 @@ fn build_erofs_from_overlay(
                 delta_meta,
                 &selinux_by_parent,
                 &mut writer,
-                &mut copy_buf,
+                &mut tar_scratch,
             )?;
         }
 
@@ -1194,7 +1296,7 @@ fn walk_delta_new_entries<W: Write>(
     delta_meta: &DeltaMetadata,
     selinux_by_parent: &HashMap<String, String>,
     writer: &mut W,
-    copy_buf: &mut [u8],
+    tar_scratch: &mut TarScratch,
 ) -> Result<()> {
     let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
@@ -1254,7 +1356,7 @@ fn walk_delta_new_entries<W: Write>(
                 capabilities_hex: None,
                 xattrs,
             };
-            write_manifest_entry(writer, delta_root, &synthetic, &rel, copy_buf)?;
+            write_manifest_entry(writer, delta_root, &synthetic, &rel, tar_scratch)?;
         }
 
         if meta.is_dir() {
@@ -1266,7 +1368,7 @@ fn walk_delta_new_entries<W: Write>(
                 delta_meta,
                 selinux_by_parent,
                 writer,
-                copy_buf,
+                tar_scratch,
             )?;
         }
     }
@@ -1302,6 +1404,7 @@ fn apply_xattr_overrides(xattrs: &mut Vec<XattrEntry>, ov: &AttrOverride) {
     for (name, value_hex) in &ov.xattrs {
         if let Some(existing) = xattrs.iter_mut().find(|x| x.name == *name) {
             existing.value_hex = value_hex.clone();
+            existing.raw_value.clear();
         } else {
             xattrs.push(XattrEntry {
                 name: name.clone(),

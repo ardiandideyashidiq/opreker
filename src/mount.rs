@@ -14,15 +14,16 @@ use fuser::{
     ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite,
     ReplyXattr, Request, Session, TimeOrNow,
 };
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::io::Write;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::info;
 
@@ -95,10 +96,19 @@ impl InodeTable {
     }
 }
 
+#[derive(Clone)]
 enum OpenHandle {
-    ReadOnlyBytes(Arc<Vec<u8>>),
+    ErofsFile {
+        part_idx: usize,
+        nid: u64,
+        cached: Arc<OnceLock<Arc<Vec<u8>>>>,
+    },
     RawBlob(usize),
-    DeltaFile(Arc<Mutex<File>>),
+    DeltaFile(Arc<File>),
+}
+
+thread_local! {
+    static READ_SCRATCH: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(128 * 1024));
 }
 
 pub struct OprekerFs {
@@ -229,7 +239,10 @@ impl OprekerFs {
 
         let mut cur_nid = volume.sb.root_nid;
         let mut cur_rel = String::new();
+        let mut parent_rel = String::new();
         for comp in rel.split('/').filter(|s| !s.is_empty()) {
+            parent_rel.clear();
+            parent_rel.push_str(&cur_rel);
             if !cur_rel.is_empty() {
                 cur_rel.push('/');
             }
@@ -240,14 +253,25 @@ impl OprekerFs {
             }
             let entries = volume.read_dir_by_nid(cur_nid).ok()?;
             let mut found = None;
-            for (name, nid, _ft) in entries {
-                if name == comp {
-                    found = Some(nid);
-                    break;
+            {
+                let mut cache = dir_cache.write().unwrap();
+                for (name, nid, _ft) in entries {
+                    if name == comp {
+                        found = Some(nid);
+                    }
+                    let entry_rel = if parent_rel.is_empty() {
+                        name
+                    } else {
+                        let mut s = String::with_capacity(parent_rel.len() + 1 + name.len());
+                        s.push_str(&parent_rel);
+                        s.push('/');
+                        s.push_str(&name);
+                        s
+                    };
+                    cache.insert(entry_rel, nid);
                 }
             }
             cur_nid = found?;
-            dir_cache.write().unwrap().insert(cur_rel.clone(), cur_nid);
         }
         Some(cur_nid)
     }
@@ -597,16 +621,18 @@ impl OprekerFs {
 
         if !opaque
             && !is_hidden_in_backing(&part_delta, rel)
-            && let BackingPart::Erofs { volume, .. } = &self.parts[part_idx]
+            && let BackingPart::Erofs { volume, dir_cache, .. } = &self.parts[part_idx]
             && let Some(nid) = self.resolve_erofs_nid(part_idx, rel)
             && let Ok(entries) = volume.read_dir_by_nid(nid)
         {
+            let mut cache = dir_cache.write().unwrap();
             for (name, child_nid, ft) in entries {
                 let child_rel = if rel.is_empty() {
                     name.clone()
                 } else {
                     format!("{rel}/{name}")
                 };
+                cache.insert(child_rel.clone(), child_nid);
                 if has_whiteout(&part_delta, &child_rel) {
                     continue;
                 }
@@ -714,9 +740,12 @@ impl Filesystem for OprekerFs {
             }
         };
 
-        let child_ino = self.inodes.write().unwrap().get_or_insert(child_key.clone());
-        match self.getattr_key(child_ino, &child_key) {
-            Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
+        match self.getattr_key(0, &child_key) {
+            Ok(mut attr) => {
+                let child_ino = self.inodes.write().unwrap().get_or_insert(child_key);
+                attr.ino = INodeNo(child_ino);
+                reply.entry(&TTL, &attr, Generation(0));
+            }
             Err(e) => reply.error(e),
         }
     }
@@ -740,6 +769,7 @@ impl Filesystem for OprekerFs {
 
         match key {
             VNodeKey::SuperRoot => {
+                let mut inodes = self.inodes.write().unwrap();
                 for (idx, p) in self.parts.iter().enumerate() {
                     let (name, ckey, ft) = match p {
                         BackingPart::Erofs { name, .. } => (
@@ -756,7 +786,7 @@ impl Filesystem for OprekerFs {
                             FileType::RegularFile,
                         ),
                     };
-                    let cino = self.inodes.write().unwrap().get_or_insert(ckey);
+                    let cino = inodes.get_or_insert(ckey);
                     items.push((cino, ft, name));
                 }
             }
@@ -768,20 +798,17 @@ impl Filesystem for OprekerFs {
                         return;
                     }
                 };
+                let mut inodes = self.inodes.write().unwrap();
                 for (name, is_dir) in entries {
                     let child_rel = if rel.is_empty() {
                         name.clone()
                     } else {
                         format!("{rel}/{name}")
                     };
-                    let cino = self
-                        .inodes
-                        .write()
-                        .unwrap()
-                        .get_or_insert(VNodeKey::PartEntry {
-                            part_idx,
-                            rel: child_rel,
-                        });
+                    let cino = inodes.get_or_insert(VNodeKey::PartEntry {
+                        part_idx,
+                        rel: child_rel,
+                    });
                     let ft = if is_dir {
                         FileType::Directory
                     } else {
@@ -872,7 +899,7 @@ impl Filesystem for OprekerFs {
                         opts.append(true);
                     }
                     match opts.open(&dpath) {
-                        Ok(f) => OpenHandle::DeltaFile(Arc::new(Mutex::new(f))),
+                        Ok(f) => OpenHandle::DeltaFile(Arc::new(f)),
                         Err(_) => {
                             reply.error(Errno::EIO);
                             return;
@@ -880,14 +907,14 @@ impl Filesystem for OprekerFs {
                     }
                 } else if delta_path.is_file() {
                     match File::open(&delta_path) {
-                        Ok(f) => OpenHandle::DeltaFile(Arc::new(Mutex::new(f))),
+                        Ok(f) => OpenHandle::DeltaFile(Arc::new(f)),
                         Err(_) => {
                             reply.error(Errno::EIO);
                             return;
                         }
                     }
                 } else {
-                    let BackingPart::Erofs { volume, .. } = &self.parts[part_idx] else {
+                    let BackingPart::Erofs { .. } = &self.parts[part_idx] else {
                         reply.error(Errno::ENOENT);
                         return;
                     };
@@ -895,12 +922,10 @@ impl Filesystem for OprekerFs {
                         reply.error(Errno::ENOENT);
                         return;
                     };
-                    match volume.read_file_by_nid(nid) {
-                        Ok(bytes) => OpenHandle::ReadOnlyBytes(Arc::new(bytes)),
-                        Err(_) => {
-                            reply.error(Errno::EIO);
-                            return;
-                        }
+                    OpenHandle::ErofsFile {
+                        part_idx,
+                        nid,
+                        cached: Arc::new(OnceLock::new()),
                     }
                 }
             }
@@ -926,19 +951,46 @@ impl Filesystem for OprekerFs {
         _lock_owner: Option<fuser::LockOwner>,
         reply: ReplyData,
     ) {
-        let guard = self.open_files.lock().unwrap();
-        let Some(handle) = guard.get(&fh.0) else {
-            reply.error(Errno::EBADF);
-            return;
+        let handle = {
+            let guard = self.open_files.lock().unwrap();
+            let Some(h) = guard.get(&fh.0) else {
+                reply.error(Errno::EBADF);
+                return;
+            };
+            h.clone()
         };
         match handle {
-            OpenHandle::ReadOnlyBytes(buf) => {
+            OpenHandle::ErofsFile {
+                part_idx,
+                nid,
+                cached,
+            } => {
+                let buf = if let Some(b) = cached.get() {
+                    b
+                } else {
+                    let BackingPart::Erofs { volume, .. } = &self.parts[part_idx] else {
+                        reply.error(Errno::EIO);
+                        return;
+                    };
+                    match volume.read_file_by_nid(nid) {
+                        Ok(bytes) => cached.get_or_init(|| Arc::new(bytes)),
+                        Err(_) => {
+                            reply.error(Errno::EIO);
+                            return;
+                        }
+                    }
+                };
                 let start = (offset as usize).min(buf.len());
                 let end = start.saturating_add(size as usize).min(buf.len());
                 reply.data(&buf[start..end]);
             }
             OpenHandle::RawBlob(part_idx) => {
-                let BackingPart::RawBlob { reader, size: total, .. } = &self.parts[*part_idx] else {
+                let BackingPart::RawBlob {
+                    reader,
+                    size: total,
+                    ..
+                } = &self.parts[part_idx]
+                else {
                     reply.error(Errno::EIO);
                     return;
                 };
@@ -947,24 +999,30 @@ impl Filesystem for OprekerFs {
                     return;
                 }
                 let take = (size as u64).min(*total - offset) as usize;
-                let mut buf = vec![0u8; take];
-                if reader.read_at(offset, &mut buf).is_err() {
-                    reply.error(Errno::EIO);
-                    return;
-                }
-                reply.data(&buf);
+                READ_SCRATCH.with(|cell| {
+                    let mut buf = cell.borrow_mut();
+                    if buf.len() < take {
+                        buf.resize(take, 0);
+                    }
+                    if reader.read_at(offset, &mut buf[..take]).is_err() {
+                        reply.error(Errno::EIO);
+                        return;
+                    }
+                    reply.data(&buf[..take]);
+                });
             }
             OpenHandle::DeltaFile(f) => {
-                let mut f = f.lock().unwrap();
-                if f.seek(SeekFrom::Start(offset)).is_err() {
-                    reply.error(Errno::EIO);
-                    return;
-                }
-                let mut buf = vec![0u8; size as usize];
-                match f.read(&mut buf) {
-                    Ok(n) => reply.data(&buf[..n]),
-                    Err(_) => reply.error(Errno::EIO),
-                }
+                let take = size as usize;
+                READ_SCRATCH.with(|cell| {
+                    let mut buf = cell.borrow_mut();
+                    if buf.len() < take {
+                        buf.resize(take, 0);
+                    }
+                    match f.read_at(&mut buf[..take], offset) {
+                        Ok(n) => reply.data(&buf[..n]),
+                        Err(_) => reply.error(Errno::EIO),
+                    }
+                });
             }
         }
     }
@@ -985,17 +1043,15 @@ impl Filesystem for OprekerFs {
             reply.error(Errno::EROFS);
             return;
         }
-        let guard = self.open_files.lock().unwrap();
-        let Some(OpenHandle::DeltaFile(f)) = guard.get(&fh.0) else {
-            reply.error(Errno::EBADF);
-            return;
+        let f = {
+            let guard = self.open_files.lock().unwrap();
+            let Some(OpenHandle::DeltaFile(f)) = guard.get(&fh.0) else {
+                reply.error(Errno::EBADF);
+                return;
+            };
+            Arc::clone(f)
         };
-        let mut f = f.lock().unwrap();
-        if f.seek(SeekFrom::Start(offset)).is_err() {
-            reply.error(Errno::EIO);
-            return;
-        }
-        match f.write(data) {
+        match f.write_at(data, offset) {
             Ok(n) => reply.written(n as u32),
             Err(_) => reply.error(Errno::EIO),
         }
@@ -1096,7 +1152,7 @@ impl Filesystem for OprekerFs {
         self.open_files
             .lock()
             .unwrap()
-            .insert(fh, OpenHandle::DeltaFile(Arc::new(Mutex::new(file))));
+            .insert(fh, OpenHandle::DeltaFile(Arc::new(file)));
         match self.getattr_key(child_ino, &child_key) {
             Ok(attr) => reply.created(&TTL, &attr, Generation(0), FileHandle(fh), fuser::FopenFlags::empty()),
             Err(e) => reply.error(e),
@@ -1173,9 +1229,12 @@ impl Filesystem for OprekerFs {
             part_idx,
             rel: child_rel,
         };
-        let child_ino = self.inodes.write().unwrap().get_or_insert(child_key.clone());
-        match self.getattr_key(child_ino, &child_key) {
-            Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
+        match self.getattr_key(0, &child_key) {
+            Ok(mut attr) => {
+                let child_ino = self.inodes.write().unwrap().get_or_insert(child_key);
+                attr.ino = INodeNo(child_ino);
+                reply.entry(&TTL, &attr, Generation(0));
+            }
             Err(e) => reply.error(e),
         }
     }
@@ -1239,9 +1298,12 @@ impl Filesystem for OprekerFs {
             part_idx,
             rel: child_rel,
         };
-        let child_ino = self.inodes.write().unwrap().get_or_insert(child_key.clone());
-        match self.getattr_key(child_ino, &child_key) {
-            Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
+        match self.getattr_key(0, &child_key) {
+            Ok(mut attr) => {
+                let child_ino = self.inodes.write().unwrap().get_or_insert(child_key);
+                attr.ino = INodeNo(child_ino);
+                reply.entry(&TTL, &attr, Generation(0));
+            }
             Err(e) => reply.error(e),
         }
     }
