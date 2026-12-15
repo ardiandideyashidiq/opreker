@@ -819,6 +819,43 @@ fn build_erofs_from_manifest(
     build_erofs_image(part_name, entries, None, out_img, compress)
 }
 
+/// Collects `ErofsBuildEntry` items from a directory on disk, applying any `fs_config` and `file_contexts`
+/// found in `config_dir` (and inheriting `/bin/` SELinux contexts for entries without explicit rules).
+pub(crate) fn collect_entries_from_dir(
+    root: &Path,
+    config_dir: Option<&Path>,
+    part_name: &str,
+) -> Result<Vec<ErofsBuildEntry>> {
+    let fs_cfg = config_dir
+        .map(|c| load_fs_config(c, part_name))
+        .unwrap_or_default();
+    let fc = config_dir
+        .map(|c| load_file_contexts(c, part_name))
+        .unwrap_or_default();
+    let mut selinux_by_parent = HashMap::new();
+    for (p, ctx) in &fc {
+        let parent = Path::new(p)
+            .parent()
+            .map(|pp| pp.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        selinux_by_parent
+            .entry(parent)
+            .or_insert_with(|| ctx.clone());
+    }
+    let seen = HashSet::new();
+    let mut out = Vec::new();
+    collect_new_entries(
+        root,
+        root,
+        &seen,
+        &fs_cfg,
+        &fc,
+        &selinux_by_parent,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
 fn collect_new_entries(
     root: &Path,
     dir: &Path,

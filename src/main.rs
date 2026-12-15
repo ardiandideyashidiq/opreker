@@ -6,6 +6,7 @@ mod dtbo;
 mod erofs;
 mod erofs_build;
 mod ext4;
+mod ext4_build;
 mod f2fs;
 mod format;
 mod fstab;
@@ -389,6 +390,17 @@ enum Commands {
         /// Partition name (e.g. vendor, product, system_ext)
         partition: String,
     },
+    /// Rebuild/resize an ext4 image to minimum size or a target size in MiB (pure Rust)
+    ResizeExt4 {
+        /// Input ext4 .img path
+        image: PathBuf,
+        /// Optional output path (overwrites input image if omitted)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Target minimum size in MiB (omitted = shrink to smallest)
+        #[arg(long)]
+        size_mb: Option<u64>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -616,6 +628,11 @@ fn main() -> Result<()> {
         Commands::PatchContexts { dir, partition } => {
             repack::run_patch_contexts(&dir, &partition).map(|_| ())
         }
+        Commands::ResizeExt4 {
+            image,
+            out,
+            size_mb,
+        } => ext4_build::run_resize_ext4(&image, out.as_deref(), size_mb).map(|_| ()),
     }
 }
 
