@@ -1,4 +1,5 @@
 mod baseline;
+mod boot;
 mod erofs;
 mod format;
 mod inspect;
@@ -6,6 +7,7 @@ mod lp;
 mod mount;
 mod overlay;
 mod payload;
+mod ramdisk;
 mod repack;
 mod sparse;
 mod unzip;
@@ -69,6 +71,9 @@ enum Commands {
         /// Skip SHA-256 verification of extracted payload partitions
         #[arg(long, default_value_t = false)]
         no_verify: bool,
+        /// Recursively extract nested content (e.g. boot ramdisk cpio)
+        #[arg(long, default_value_t = false)]
+        deep: bool,
     },
     /// Repack an unpacked directory back into a lossless super.img
     Repack {
@@ -155,6 +160,7 @@ fn main() -> Result<()> {
             jobs,
             partitions,
             no_verify,
+            deep,
         } => run_unpack(
             &image,
             out.as_deref(),
@@ -162,6 +168,7 @@ fn main() -> Result<()> {
             jobs,
             partitions.as_deref(),
             !no_verify,
+            deep,
         ),
         Commands::Repack {
             dir,
@@ -222,6 +229,7 @@ fn run_unpack(
     jobs: Option<usize>,
     partitions: Option<&str>,
     verify_payload: bool,
+    deep: bool,
 ) -> Result<()> {
     let total_t0 = Instant::now();
 
@@ -288,6 +296,13 @@ fn run_unpack(
             verify_payload,
             jobs,
         )?;
+    } else if kind == ImageKind::Boot || kind == ImageKind::VendorBoot {
+        let fmt = if kind == ImageKind::VendorBoot {
+            "vendor_boot"
+        } else {
+            "boot"
+        };
+        crate::boot::unpack_boot(image_path, &src, fmt, &out_dir, deep)?;
     } else if let Ok(lp_meta) = parse_lp_metadata(&src) {
         unpack_super(image_path, &out_dir, &config_dir, &src, &lp_meta)?;
     } else {

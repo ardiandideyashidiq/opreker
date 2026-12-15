@@ -24,6 +24,8 @@ pub fn run_inspect(image: &Path, json: bool) -> Result<()> {
                 .context("failed to serialize super metadata")?,
         ),
         ImageKind::Payload => Some(crate::payload::inspect_payload(&src)?),
+        ImageKind::Boot => Some(crate::boot::inspect_boot(&src, "boot")?),
+        ImageKind::VendorBoot => Some(crate::boot::inspect_boot(&src, "vendor_boot")?),
         _ => None,
     };
     let info = ImageInfo { probe, details };
