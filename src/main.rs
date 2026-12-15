@@ -11,6 +11,7 @@ mod format;
 mod fstab;
 mod inspect;
 mod kdz;
+mod kernelsu;
 mod logo;
 mod lp;
 mod magisk;
@@ -238,6 +239,29 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         recovery_mode: bool,
     },
+    /// Patch a boot/init_boot/vendor_boot image with KernelSU LKM (pure Rust)
+    KsuPatch {
+        /// Path to boot.img (or init_boot.img / vendor_boot.img)
+        boot: PathBuf,
+        /// Optional KernelSU Manager APK (.apk) to extract ksuinit and kernelsu.ko from
+        #[arg(long)]
+        apk: Option<PathBuf>,
+        /// Optional path to kernelsu.ko (overrides APK asset)
+        #[arg(long)]
+        kmod: Option<PathBuf>,
+        /// Optional path to ksuinit (overrides APK asset)
+        #[arg(long)]
+        init: Option<PathBuf>,
+        /// Optional KMI string (e.g. android14-6.1; auto-detected from kernel when omitted)
+        #[arg(long)]
+        kmi: Option<String>,
+        /// Target ABI inside APK (arm64-v8a, armeabi-v7a, x86, x86_64)
+        #[arg(long, default_value = "arm64-v8a")]
+        arch: String,
+        /// Output patched image path (defaults to <boot_stem>_kernelsu_patched.img)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -368,6 +392,24 @@ fn main() -> Result<()> {
                 recovery_mode,
             };
             magisk::run_magisk_patch(&boot, &apk, out.as_deref(), &opts).map(|_| ())
+        }
+        Commands::KsuPatch {
+            boot,
+            apk,
+            kmod,
+            init,
+            kmi,
+            arch,
+            out,
+        } => {
+            let opts = kernelsu::KsuPatchOptions {
+                apk,
+                kmod,
+                init,
+                kmi,
+                arch,
+            };
+            kernelsu::run_ksu_patch(&boot, out.as_deref(), &opts).map(|_| ())
         }
     }
 }
