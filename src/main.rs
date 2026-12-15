@@ -13,7 +13,9 @@ mod kdz;
 mod logo;
 mod lp;
 mod mount;
+mod ofp;
 mod overlay;
+mod ozip;
 mod pac;
 mod payload;
 mod ramdisk;
@@ -338,6 +340,12 @@ fn run_unpack(
         crate::kdz::unpack_kdz(image_path, &src, &out_dir)?;
     } else if kind == ImageKind::Dz {
         crate::kdz::unpack_dz(image_path, &src, &out_dir)?;
+    } else if kind == ImageKind::Ozip {
+        crate::ozip::unpack_ozip(image_path, &src, &out_dir)?;
+    } else if kind == ImageKind::Ofp {
+        crate::ofp::unpack_ofp(image_path, &src, &out_dir)?;
+    } else if kind == ImageKind::Ops {
+        crate::ofp::unpack_ops(image_path, &src, &out_dir)?;
     } else if let Ok(lp_meta) = parse_lp_metadata(&src) {
         unpack_super(image_path, &out_dir, &config_dir, &src, &lp_meta)?;
     } else {

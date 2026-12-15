@@ -43,6 +43,9 @@ pub enum ImageKind {
     Pac,
     Kdz,
     Dz,
+    Ozip,
+    Ofp,
+    Ops,
     Raw,
 }
 
@@ -68,6 +71,9 @@ impl ImageKind {
             Self::Pac => "pac",
             Self::Kdz => "kdz",
             Self::Dz => "dz",
+            Self::Ozip => "ozip",
+            Self::Ofp => "ofp",
+            Self::Ops => "ops",
             Self::Raw => "raw",
         }
     }
@@ -129,6 +135,9 @@ pub fn detect_kind(src: &ImageSource) -> Result<ImageKind> {
     if magic_starts_with(&head, crate::kdz::DZ_MAGIC) {
         return Ok(ImageKind::Dz);
     }
+    if magic_starts_with(&head, crate::ozip::OZIP_MAGIC) {
+        return Ok(ImageKind::Ozip);
+    }
     if magic_starts_with(&head, ZIP_MAGIC) {
         return Ok(ImageKind::Zip);
     }
@@ -161,6 +170,13 @@ pub fn detect_kind(src: &ImageSource) -> Result<ImageKind> {
     }
     if parse_lp_metadata(src).is_ok() {
         return Ok(ImageKind::Super);
+    }
+    if let Some(kind) = crate::ofp::is_ofp_or_ops(src) {
+        return Ok(if kind == "ops" {
+            ImageKind::Ops
+        } else {
+            ImageKind::Ofp
+        });
     }
     let tar_head = read_magic(src, 0, 512)?;
     if crate::archive::is_tar_header(&tar_head) {
