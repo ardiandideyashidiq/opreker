@@ -1,5 +1,5 @@
 use crate::sparse::{ImageChunk, ImageSource, read_u32_le, read_u64_le};
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;

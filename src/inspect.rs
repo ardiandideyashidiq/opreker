@@ -42,6 +42,8 @@ pub fn run_inspect(image: &Path, json: bool) -> Result<()> {
         ImageKind::Amlogic => Some(crate::amlogic::inspect_amlogic(&src)?),
         ImageKind::Rockchip => Some(crate::rockchip::inspect_rockchip(&src)?),
         ImageKind::Romfs => Some(crate::romfs::inspect_romfs(&src)?),
+        ImageKind::Squashfs => Some(crate::squashfs::inspect_squashfs(image, &src)?),
+        ImageKind::Splash => Some(crate::splash::inspect_splash(&src)?),
         ImageKind::UpdateApp => Some(crate::vendor_fmt::inspect_update_app(&src)?),
         ImageKind::Allwinner => Some(crate::vendor_fmt::inspect_allwinner(&src)?),
         ImageKind::Nb0 => Some(crate::vendor_fmt::inspect_nb0(&src)?),

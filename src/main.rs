@@ -29,6 +29,8 @@ mod romfs;
 mod sdat;
 mod selinux;
 mod sparse;
+mod splash;
+mod squashfs;
 mod unzip;
 mod vendor_fmt;
 
@@ -564,6 +566,10 @@ fn run_unpack(
         crate::rockchip::unpack_rockchip(image_path, &src, &out_dir)?;
     } else if kind == ImageKind::Romfs {
         crate::romfs::unpack_romfs(image_path, &src, &out_dir)?;
+    } else if kind == ImageKind::Squashfs {
+        crate::squashfs::unpack_squashfs(image_path, &src, &out_dir)?;
+    } else if kind == ImageKind::Splash {
+        crate::splash::unpack_splash(&src, &out_dir)?;
     } else if kind == ImageKind::Zip {
         crate::unzip::run_unzip(image_path, Some(&out_dir), None, false)?;
     } else if kind == ImageKind::Tar {

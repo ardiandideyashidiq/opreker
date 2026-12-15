@@ -36,6 +36,8 @@ pub enum ImageKind {
     Amlogic,
     Rockchip,
     Romfs,
+    Squashfs,
+    Splash,
     Payload,
     Zip,
     Tar,
@@ -68,6 +70,8 @@ impl ImageKind {
             Self::Amlogic => "amlogic",
             Self::Rockchip => "rockchip",
             Self::Romfs => "romfs",
+            Self::Squashfs => "squashfs",
+            Self::Splash => "splash",
             Self::Payload => "payload",
             Self::Zip => "zip",
             Self::Tar => "tar",
@@ -133,6 +137,12 @@ pub fn detect_kind(src: &ImageSource) -> Result<ImageKind> {
     }
     if magic_starts_with(&head, ROMFS_MAGIC) {
         return Ok(ImageKind::Romfs);
+    }
+    if magic_starts_with(&head, crate::squashfs::SQUASHFS_MAGIC) {
+        return Ok(ImageKind::Squashfs);
+    }
+    if crate::splash::is_splash_source(src).is_some() {
+        return Ok(ImageKind::Splash);
     }
     if magic_starts_with(&head, RSCE_MAGIC) {
         return Ok(ImageKind::Rockchip);

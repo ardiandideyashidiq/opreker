@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 aes = "0.8"
 anyhow = "1.0.105"
+backhand = "0.25.5"
 blake3 = { version = "1.8.9", features = ["mmap", "rayon"] }
 brotli = "9.1.5"
 bzip2 = "0.6.1"
