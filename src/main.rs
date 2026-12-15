@@ -1,0 +1,408 @@
+mod baseline;
+mod erofs;
+mod lp;
+mod mount;
+mod overlay;
+mod repack;
+mod sparse;
+
+use crate::baseline::{
+    BaselineMetadata, PartitionBaseline, compute_partition_baseline,
+    compute_partition_image_baseline, save_baseline_image_and_hash, sha256_file,
+};
+
+use crate::erofs::{ErofsVolume, FileManifestEntry};
+use crate::lp::{LpMetadata, PartitionReader, extract_partition_raw, parse_lp_metadata};
+use crate::sparse::ImageSource;
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use rayon::prelude::*;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use tracing::info;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser)]
+#[command(name = "opreker", about = "Blazing-fast lossless Android image unpacker")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Unpack a sparse/raw super.img or EROFS partition image losslessly
+    Unpack {
+        /// Path to super.img or partition image
+        image: PathBuf,
+        /// Output directory (defaults to <image_stem>_unpacked next to current dir or tmp)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Attempt to apply xattrs (e.g. security.selinux) directly on extracted files
+        #[arg(long, default_value_t = false)]
+        apply_xattrs: bool,
+        /// Number of rayon worker threads (defaults to all logical CPUs)
+        #[arg(short, long)]
+        jobs: Option<usize>,
+    },
+    /// Repack an unpacked directory back into a lossless super.img
+    Repack {
+        /// Path to unpacked directory (containing config/super_layout.json)
+        dir: PathBuf,
+        /// Output super.img path
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// EROFS compression algorithm when rebuilding (e.g. lz4, lz4hc, zstd; defaults to lz4)
+        #[arg(short = 'z', long)]
+        compress: Option<String>,
+        /// Output Android sparse image (default: preserve baseline format, or sparse if no baseline)
+        #[arg(long, conflicts_with = "no_sparse")]
+        sparse: bool,
+        /// Output raw image instead of Android sparse image
+        #[arg(long, conflicts_with = "sparse")]
+        no_sparse: bool,
+        /// Keep intermediate partition .img files
+        #[arg(long, default_value_t = false)]
+        keep_partitions: bool,
+        /// Number of rayon worker threads (defaults to all logical CPUs)
+        #[arg(short, long)]
+        jobs: Option<usize>,
+    },
+    /// Instantly mount a super.img or EROFS partition image via FUSE (with CoW delta overlay)
+    Mount {
+        /// Path to super.img or EROFS partition image
+        image: PathBuf,
+        /// Mountpoint directory (defaults to <image_stem>_mnt)
+        mountpoint: Option<PathBuf>,
+        /// Mount strictly read-only (disallow edits)
+        #[arg(long, default_value_t = false)]
+        ro: bool,
+        /// Run FUSE session in foreground instead of daemonizing
+        #[arg(short, long, default_value_t = false)]
+        foreground: bool,
+        /// Internal readiness notification file for daemon startup
+        #[arg(long, hide = true)]
+        ready_file: Option<PathBuf>,
+    },
+    /// Unmount an opreker FUSE mountpoint (preserves delta edits for repack unless --discard)
+    Umount {
+        /// Mountpoint directory
+        mountpoint: PathBuf,
+        /// Discard delta edits and remove sidecar state directory
+        #[arg(long, default_value_t = false)]
+        discard: bool,
+    },
+    /// Show modified partitions and delta summary for a mounted/unmounted workspace
+    Status {
+        /// Mountpoint directory
+        mountpoint: PathBuf,
+    },
+}
+
+fn main() -> Result<()> {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .init();
+
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Unpack {
+            image,
+            out,
+            apply_xattrs,
+            jobs,
+        } => run_unpack(&image, out.as_deref(), apply_xattrs, jobs),
+        Commands::Repack {
+            dir,
+            out,
+            compress,
+            sparse,
+            no_sparse,
+            keep_partitions,
+            jobs,
+        } => {
+            let out_path = out.unwrap_or_else(|| {
+                dir.parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("super-repacked.img")
+            });
+            let sparse_override = if sparse {
+                Some(true)
+            } else if no_sparse {
+                Some(false)
+            } else {
+                None
+            };
+            repack::run_repack(
+                &dir,
+                &out_path,
+                compress.as_deref(),
+                sparse_override,
+                keep_partitions,
+                jobs,
+            )
+        }
+        Commands::Mount {
+            image,
+            mountpoint,
+            ro,
+            foreground,
+            ready_file,
+        } => mount::run_mount(
+            &image,
+            mountpoint.as_deref(),
+            ro,
+            foreground,
+            ready_file.as_deref(),
+        ),
+        Commands::Umount {
+            mountpoint,
+            discard,
+        } => mount::run_umount(&mountpoint, discard),
+        Commands::Status { mountpoint } => mount::run_status(&mountpoint),
+    }
+}
+
+fn run_unpack(
+    image_path: &Path,
+    out_opt: Option<&Path>,
+    apply_xattrs: bool,
+    jobs: Option<usize>,
+) -> Result<()> {
+    let total_t0 = Instant::now();
+
+    if let Some(n) = jobs {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build_global()
+            .context("failed to configure rayon thread pool")?;
+    }
+
+    let out_dir = match out_opt {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let stem = image_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unpacked");
+            image_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(format!("{stem}_unpacked"))
+        }
+    };
+    info!(
+        image = %image_path.display(),
+        out = %out_dir.display(),
+        threads = rayon::current_num_threads(),
+        "unpack.start"
+    );
+    let config_dir = out_dir.join("config");
+    fs::create_dir_all(&config_dir)?;
+
+    let file = File::open(image_path)
+        .with_context(|| format!("failed to open {}", image_path.display()))?;
+
+    let t_sparse = Instant::now();
+    let src = ImageSource::open(&file)?;
+    info!(
+        sparse = src.is_sparse(),
+        chunks = src.chunk_count(),
+        virtual_bytes = src.len(),
+        elapsed_ms = t_sparse.elapsed().as_millis(),
+        "image.indexed"
+    );
+
+    if let Ok(lp_meta) = parse_lp_metadata(&src) {
+        unpack_super(image_path, &out_dir, &config_dir, &src, &lp_meta)?;
+    } else {
+        unpack_partition(image_path, &out_dir, &config_dir, &src, apply_xattrs)?;
+    }
+
+    info!(
+        out = %out_dir.display(),
+        total_ms = total_t0.elapsed().as_millis(),
+        "unpack.complete"
+    );
+    Ok(())
+}
+
+fn unpack_super(
+    image_path: &Path,
+    out_dir: &Path,
+    config_dir: &Path,
+    src: &ImageSource,
+    lp_meta: &LpMetadata,
+) -> Result<()> {
+    let layout_path = config_dir.join("super_layout.json");
+    let layout_file = BufWriter::new(File::create(&layout_path)?);
+    serde_json::to_writer_pretty(layout_file, lp_meta)?;
+
+    let non_empty: Vec<_> = lp_meta
+        .partitions
+        .iter()
+        .filter(|p| p.size_bytes > 0)
+        .collect();
+    info!(
+        partitions = non_empty.len(),
+        total_partitions = lp_meta.partitions.len(),
+        "super.metadata.parsed"
+    );
+
+    let t_base = Instant::now();
+    let baseline_img_path = config_dir.join(".baseline.img");
+    let (part_baselines_res, (baseline_res, layout_sha_res)) = rayon::join(
+        || {
+            non_empty
+                .par_iter()
+                .map(|part| -> Result<PartitionBaseline> {
+                    let t_part = Instant::now();
+                    let part_img_path = out_dir.join(format!("{}.img", part.name));
+                    info!(
+                        partition = %part.name,
+                        size_mb = part.size_bytes / (1024 * 1024),
+                        out = %part_img_path.display(),
+                        "partition.extract.start"
+                    );
+                    extract_partition_raw(src, part, &part_img_path)?;
+                    let pb = compute_partition_image_baseline(&part_img_path, &part.name)?;
+                    info!(
+                        partition = %part.name,
+                        size_mb = part.size_bytes / (1024 * 1024),
+                        elapsed_ms = t_part.elapsed().as_millis(),
+                        "partition.extracted"
+                    );
+                    Ok(pb)
+                })
+                .collect::<Result<Vec<_>>>()
+        },
+        || {
+            rayon::join(
+                || save_baseline_image_and_hash(image_path, &baseline_img_path),
+                || sha256_file(&layout_path),
+            )
+        },
+    );
+    let part_baselines = part_baselines_res?;
+    let (original_sha256, original_size) = baseline_res?;
+    let super_layout_sha256 = layout_sha_res?;
+    let baseline = BaselineMetadata {
+        version: 1,
+        original_sha256: original_sha256.clone(),
+        original_size,
+        original_is_sparse: src.is_sparse(),
+        is_super: true,
+        baseline_image_relpath: "config/.baseline.img".to_string(),
+        super_layout_sha256: Some(super_layout_sha256),
+        partitions: part_baselines,
+    };
+    let baseline_file = BufWriter::new(File::create(config_dir.join("baseline.json"))?);
+    serde_json::to_writer_pretty(baseline_file, &baseline)?;
+    info!(
+        sha256 = %original_sha256,
+        elapsed_ms = t_base.elapsed().as_millis(),
+        "baseline.recorded"
+    );
+    Ok(())
+}
+
+fn unpack_partition(
+    image_path: &Path,
+    out_dir: &Path,
+    config_dir: &Path,
+    src: &ImageSource,
+    apply_xattrs: bool,
+) -> Result<()> {
+    let t_part = Instant::now();
+    let reader = PartitionReader::from_whole_image(src);
+    let vol = ErofsVolume::open(&reader)?;
+    let part_name = image_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("partition");
+    info!(partition = part_name, "partition.unpack.start");
+    let part_out = out_dir.join(part_name);
+    let manifests = vol.extract_all(part_name, &part_out, apply_xattrs)?;
+    let count = manifests.len();
+    write_partition_metadata(config_dir, part_name, &manifests)?;
+    let pb = compute_partition_baseline(config_dir, &part_out, part_name)?;
+    let baseline_img_path = config_dir.join(".baseline.img");
+    let (original_sha256, original_size) =
+        save_baseline_image_and_hash(image_path, &baseline_img_path)?;
+    let baseline = BaselineMetadata {
+        version: 1,
+        original_sha256: original_sha256.clone(),
+        original_size,
+        original_is_sparse: src.is_sparse(),
+        is_super: false,
+        baseline_image_relpath: "config/.baseline.img".to_string(),
+        super_layout_sha256: None,
+        partitions: vec![pb],
+    };
+    let baseline_file = BufWriter::new(File::create(config_dir.join("baseline.json"))?);
+    serde_json::to_writer_pretty(baseline_file, &baseline)?;
+    info!(
+        partition = part_name,
+        entries = count,
+        sha256 = %original_sha256,
+        elapsed_ms = t_part.elapsed().as_millis(),
+        "partition.unpacked"
+    );
+    Ok(())
+}
+
+fn write_partition_metadata(
+    config_dir: &Path,
+    part_name: &str,
+    manifests: &[FileManifestEntry],
+) -> Result<()> {
+    let fs_cfg_path = config_dir.join(format!("{part_name}_fs_config"));
+    let fc_path = config_dir.join(format!("{part_name}_file_contexts"));
+    let json_path = config_dir.join(format!("{part_name}_manifest.json"));
+
+    let mut fs_cfg = BufWriter::new(File::create(fs_cfg_path)?);
+    let mut fc = BufWriter::new(File::create(fc_path)?);
+
+    for m in manifests {
+        let rel = if m.path.is_empty() {
+            part_name.to_string()
+        } else {
+            format!("{part_name}/{}", m.path)
+        };
+        let perm = m.mode & 0o7777;
+        if let Some(cap) = &m.capabilities_hex {
+            writeln!(fs_cfg, "{rel} {} {} {perm:04o} capabilities=0x{cap}", m.uid, m.gid)?;
+        } else {
+            writeln!(fs_cfg, "{rel} {} {} {perm:04o}", m.uid, m.gid)?;
+        }
+
+        if let Some(ctx) = &m.selinux_context {
+            let escaped = escape_file_context_path(&rel);
+            writeln!(fc, "/{escaped} {ctx}")?;
+        }
+    }
+    fs_cfg.flush()?;
+    fc.flush()?;
+
+    let json_file = BufWriter::new(File::create(json_path)?);
+    serde_json::to_writer(json_file, manifests)?;
+    Ok(())
+}
+
+fn escape_file_context_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 8);
+    for ch in path.chars() {
+        match ch {
+            '.' | '+' | '*' | '?' | '[' | ']' | '(' | ')' | '{' | '}' | '^' | '$' | '|' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}

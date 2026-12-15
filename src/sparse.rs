@@ -1,0 +1,414 @@
+use anyhow::{Context, Result, bail};
+use memmap2::{Advice, Mmap, MmapOptions};
+use std::borrow::Cow;
+use std::fs::File;
+
+const SPARSE_HEADER_MAGIC: u32 = 0xED26_FF3A;
+const SPARSE_HEADER_SIZE: usize = 28;
+const CHUNK_HEADER_SIZE: usize = 12;
+
+const CHUNK_TYPE_RAW: u16 = 0xCAC1;
+const CHUNK_TYPE_FILL: u16 = 0xCAC2;
+const CHUNK_TYPE_DONT_CARE: u16 = 0xCAC3;
+const CHUNK_TYPE_CRC32: u16 = 0xCAC4;
+
+#[derive(Debug, Clone)]
+pub enum SegmentKind {
+    Raw { file_offset: u64 },
+    Fill(u32),
+    Zero,
+}
+
+#[derive(Debug, Clone)]
+pub struct SparseSegment {
+    pub out_start: u64,
+    pub out_end: u64,
+    pub kind: SegmentKind,
+}
+
+/// Zero-copy virtual reader over either a raw image or an Android sparse image backed by `mmap`.
+pub enum ImageSource {
+    Raw {
+        mmap: Mmap,
+    },
+    Sparse {
+        mmap: Mmap,
+        total_size: u64,
+        segments: Vec<SparseSegment>,
+    },
+}
+
+impl ImageSource {
+    /// Memory-maps the image file and, if Android sparse magic is present, indexes all chunks
+    /// in memory without writing an intermediate raw file.
+    pub fn open(file: &File) -> Result<Self> {
+        // SAFETY: The input image is opened read-only and not mutated during unpack.
+        let mmap = unsafe { MmapOptions::new().map(file) }
+            .context("failed to mmap input image")?;
+        let _ = mmap.advise(Advice::WillNeed);
+
+        if mmap.len() >= SPARSE_HEADER_SIZE && read_u32_le(&mmap, 0) == SPARSE_HEADER_MAGIC {
+            return Self::parse_sparse(mmap);
+        }
+        Ok(Self::Raw { mmap })
+    }
+
+    fn parse_sparse(mmap: Mmap) -> Result<Self> {
+        let data = &mmap[..];
+        let major = read_u16_le(data, 4);
+        let minor = read_u16_le(data, 6);
+        if major != 1 || minor != 0 {
+            bail!("unsupported sparse image version {major}.{minor}");
+        }
+        let file_hdr_sz = read_u16_le(data, 8) as usize;
+        let chunk_hdr_sz = read_u16_le(data, 10) as usize;
+        let blk_sz = read_u32_le(data, 12) as u64;
+        let total_blks = read_u32_le(data, 16) as u64;
+        let total_chunks = read_u32_le(data, 20) as usize;
+
+        if file_hdr_sz < SPARSE_HEADER_SIZE || chunk_hdr_sz < CHUNK_HEADER_SIZE {
+            bail!("invalid sparse header sizes: file={file_hdr_sz}, chunk={chunk_hdr_sz}");
+        }
+
+        let mut segments = Vec::with_capacity(total_chunks);
+        let mut file_pos = file_hdr_sz;
+        let mut out_pos = 0u64;
+
+        for idx in 0..total_chunks {
+            if file_pos + chunk_hdr_sz > data.len() {
+                bail!("truncated sparse chunk header at chunk {idx}");
+            }
+            let chunk_type = read_u16_le(data, file_pos);
+            let chunk_sz = read_u32_le(data, file_pos + 4) as u64;
+            let total_sz = read_u32_le(data, file_pos + 8) as usize;
+            file_pos += chunk_hdr_sz;
+
+            let payload_sz = total_sz
+                .checked_sub(chunk_hdr_sz)
+                .ok_or_else(|| anyhow::anyhow!("invalid chunk total_sz {total_sz} at {idx}"))?;
+
+            if file_pos + payload_sz > data.len() {
+                bail!("truncated sparse chunk payload at chunk {idx}");
+            }
+
+            let out_bytes = chunk_sz * blk_sz;
+            match chunk_type {
+                CHUNK_TYPE_RAW => {
+                    if payload_sz as u64 != out_bytes {
+                        bail!(
+                            "raw chunk {idx} size mismatch: payload={payload_sz}, expected={out_bytes}"
+                        );
+                    }
+                    segments.push(SparseSegment {
+                        out_start: out_pos,
+                        out_end: out_pos + out_bytes,
+                        kind: SegmentKind::Raw {
+                            file_offset: file_pos as u64,
+                        },
+                    });
+                }
+                CHUNK_TYPE_FILL => {
+                    if payload_sz != 4 {
+                        bail!("fill chunk {idx} expected 4-byte payload, got {payload_sz}");
+                    }
+                    let val = read_u32_le(data, file_pos);
+                    segments.push(SparseSegment {
+                        out_start: out_pos,
+                        out_end: out_pos + out_bytes,
+                        kind: SegmentKind::Fill(val),
+                    });
+                }
+                CHUNK_TYPE_DONT_CARE => {
+                    if out_bytes > 0 {
+                        segments.push(SparseSegment {
+                            out_start: out_pos,
+                            out_end: out_pos + out_bytes,
+                            kind: SegmentKind::Zero,
+                        });
+                    }
+                }
+                CHUNK_TYPE_CRC32 => {}
+                other => {
+                    bail!("unknown sparse chunk type 0x{other:04x} at chunk {idx}");
+                }
+            }
+
+            file_pos += payload_sz;
+            out_pos += out_bytes;
+        }
+
+        let total_size = total_blks * blk_sz;
+        Ok(Self::Sparse {
+            mmap,
+            total_size,
+            segments,
+        })
+    }
+
+    #[inline]
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Raw { mmap } => mmap.len() as u64,
+            Self::Sparse { total_size, .. } => *total_size,
+        }
+    }
+
+    #[inline]
+    pub fn is_sparse(&self) -> bool {
+        matches!(self, Self::Sparse { .. })
+    }
+
+    pub fn chunk_count(&self) -> usize {
+        match self {
+            Self::Raw { .. } => 0,
+            Self::Sparse { segments, .. } => segments.len(),
+        }
+    }
+
+    /// Returns the underlying physical file offset if `[offset..offset+len]` is backed by a
+    /// contiguous raw segment in the file (used for zero-copy `copy_file_range` / `mmap`).
+    #[inline]
+    pub fn physical_file_offset(&self, offset: u64) -> Option<u64> {
+        match self {
+            Self::Raw { mmap } => (offset < mmap.len() as u64).then_some(offset),
+            Self::Sparse {
+                total_size,
+                segments,
+                ..
+            } => {
+                if offset >= *total_size {
+                    return None;
+                }
+                let idx = segments.partition_point(|s| s.out_end <= offset);
+                let seg = segments.get(idx)?;
+                if offset >= seg.out_start && offset < seg.out_end {
+                    match seg.kind {
+                        SegmentKind::Raw { file_offset } => {
+                            Some(file_offset + (offset - seg.out_start))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Returns a zero-copy slice directly from `mmap` when `[offset..offset+len]` falls inside
+    /// a single contiguous raw segment; otherwise copies/fills into `scratch`.
+    pub fn read_slice<'a>(
+        &'a self,
+        offset: u64,
+        len: usize,
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<Cow<'a, [u8]>> {
+        if len == 0 {
+            return Ok(Cow::Borrowed(&[]));
+        }
+        match self {
+            Self::Raw { mmap } => {
+                let start = offset as usize;
+                let end = start
+                    .checked_add(len)
+                    .ok_or_else(|| anyhow::anyhow!("read_slice offset overflow"))?;
+                if end > mmap.len() {
+                    bail!("read out of bounds: {offset}..{end} > {}", mmap.len());
+                }
+                Ok(Cow::Borrowed(&mmap[start..end]))
+            }
+            Self::Sparse {
+                mmap,
+                total_size,
+                segments,
+            } => {
+                let end = offset + len as u64;
+                if end > *total_size {
+                    bail!("sparse read out of bounds: {offset}..{end} > {total_size}");
+                }
+                let idx = segments.partition_point(|s| s.out_end <= offset);
+                if let Some(seg) = segments.get(idx)
+                    && offset >= seg.out_start
+                    && end <= seg.out_end
+                    && let SegmentKind::Raw { file_offset } = seg.kind
+                {
+                    let rel = (offset - seg.out_start) as usize;
+                    let start = file_offset as usize + rel;
+                    return Ok(Cow::Borrowed(&mmap[start..start + len]));
+                }
+                scratch.resize(len, 0);
+                self.read_at(offset, scratch)?;
+                Ok(Cow::Borrowed(scratch.as_slice()))
+            }
+        }
+    }
+
+    /// Reads exact `buf.len()` bytes starting at virtual `offset`.
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Raw { mmap } => {
+                let start = offset as usize;
+                let end = start
+                    .checked_add(buf.len())
+                    .ok_or_else(|| anyhow::anyhow!("read_at offset overflow"))?;
+                if end > mmap.len() {
+                    bail!("read_at out of bounds: {offset}..{end} > {}", mmap.len());
+                }
+                buf.copy_from_slice(&mmap[start..end]);
+                Ok(())
+            }
+            Self::Sparse {
+                mmap,
+                total_size,
+                segments,
+            } => {
+                let end = offset + buf.len() as u64;
+                if end > *total_size {
+                    bail!("sparse read_at out of bounds: {offset}..{end} > {total_size}");
+                }
+                let mut idx = segments.partition_point(|s| s.out_end <= offset);
+                let mut cur_out = offset;
+                let mut dst_pos = 0usize;
+
+                while dst_pos < buf.len() {
+                    let seg = segments
+                        .get(idx)
+                        .ok_or_else(|| anyhow::anyhow!("missing sparse segment at {cur_out}"))?;
+                    let avail = (seg.out_end - cur_out) as usize;
+                    let take = avail.min(buf.len() - dst_pos);
+                    let dst = &mut buf[dst_pos..dst_pos + take];
+
+                    match seg.kind {
+                        SegmentKind::Raw { file_offset } => {
+                            let rel = (cur_out - seg.out_start) as usize;
+                            let src_start = file_offset as usize + rel;
+                            dst.copy_from_slice(&mmap[src_start..src_start + take]);
+                        }
+                        SegmentKind::Fill(val) => {
+                            let pattern = val.to_le_bytes();
+                            let phase = ((cur_out - seg.out_start) & 3) as usize;
+                            if phase == 0 && val == 0 {
+                                dst.fill(0);
+                            } else {
+                                for (i, b) in dst.iter_mut().enumerate() {
+                                    *b = pattern[(phase + i) & 3];
+                                }
+                            }
+                        }
+                        SegmentKind::Zero => {
+                            dst.fill(0);
+                        }
+                    }
+
+                    cur_out += take as u64;
+                    dst_pos += take;
+                    idx += 1;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+#[inline]
+pub(crate) fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[inline]
+pub(crate) fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_file(bytes: &[u8]) -> (std::path::PathBuf, File) {
+        let mut path = std::env::temp_dir();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        path.push(format!("opreker_sparse_test_{nanos}_{}.bin", std::process::id()));
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(bytes).unwrap();
+        }
+        let f = File::open(&path).unwrap();
+        (path, f)
+    }
+
+    #[test]
+    fn sparse_raw_fill_dont_care_and_bounds() {
+        let mut img = Vec::new();
+        img.extend_from_slice(&SPARSE_HEADER_MAGIC.to_le_bytes());
+        img.extend_from_slice(&1u16.to_le_bytes());
+        img.extend_from_slice(&0u16.to_le_bytes());
+        img.extend_from_slice(&28u16.to_le_bytes());
+        img.extend_from_slice(&12u16.to_le_bytes());
+        img.extend_from_slice(&4096u32.to_le_bytes());
+        img.extend_from_slice(&3u32.to_le_bytes());
+        img.extend_from_slice(&3u32.to_le_bytes());
+        img.extend_from_slice(&0u32.to_le_bytes());
+
+        // Chunk 0: RAW, 1 block
+        img.extend_from_slice(&CHUNK_TYPE_RAW.to_le_bytes());
+        img.extend_from_slice(&0u16.to_le_bytes());
+        img.extend_from_slice(&1u32.to_le_bytes());
+        img.extend_from_slice(&(12 + 4096u32).to_le_bytes());
+        img.extend(std::iter::repeat_n(0xAAu8, 4096));
+
+        // Chunk 1: FILL, 1 block
+        img.extend_from_slice(&CHUNK_TYPE_FILL.to_le_bytes());
+        img.extend_from_slice(&0u16.to_le_bytes());
+        img.extend_from_slice(&1u32.to_le_bytes());
+        img.extend_from_slice(&(12 + 4u32).to_le_bytes());
+        img.extend_from_slice(&0x1122_3344u32.to_le_bytes());
+
+        // Chunk 2: DONT_CARE, 1 block
+        img.extend_from_slice(&CHUNK_TYPE_DONT_CARE.to_le_bytes());
+        img.extend_from_slice(&0u16.to_le_bytes());
+        img.extend_from_slice(&1u32.to_le_bytes());
+        img.extend_from_slice(&12u32.to_le_bytes());
+
+        let (path, file) = make_temp_file(&img);
+        let src = ImageSource::open(&file).unwrap();
+        assert!(src.is_sparse());
+        assert_eq!(src.len(), 3 * 4096);
+        assert_eq!(src.chunk_count(), 3);
+
+        let mut buf = vec![0u8; 4100];
+        src.read_at(4092, &mut buf).unwrap();
+        assert_eq!(&buf[..4], &[0xAA; 4]);
+        assert_eq!(&buf[4..8], &0x1122_3344u32.to_le_bytes());
+
+        let mut zero_buf = vec![0xFFu8; 4096];
+        src.read_at(8192, &mut zero_buf).unwrap();
+        assert!(zero_buf.iter().all(|&b| b == 0));
+
+        assert!(src.read_at(3 * 4096, &mut [0u8; 1]).is_err());
+        drop(src);
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+}
