@@ -28,6 +28,7 @@ pub fn run_inspect(image: &Path, json: bool) -> Result<()> {
         ImageKind::VendorBoot => Some(crate::boot::inspect_boot(&src, "vendor_boot")?),
         ImageKind::Dtbo => Some(crate::dtbo::inspect_dtbo(&src)?),
         ImageKind::Ext4 => Some(crate::ext4::inspect_ext4(&src)?),
+        ImageKind::Logo => Some(crate::logo::inspect_logo(&src)?),
         _ => None,
     };
     let info = ImageInfo { probe, details };

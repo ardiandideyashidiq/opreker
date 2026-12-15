@@ -11,6 +11,7 @@ pub const EROFS_SUPER_MAGIC: u32 = 0xE0F5_E1E2;
 pub const EXT4_MAGIC_OFFSET: u64 = 1024 + 0x38;
 pub const EXT4_SUPER_MAGIC: u16 = 0xEF53;
 pub const DTBO_MAGIC: u32 = 0xD7B7_AB1E;
+pub const MTK_PART_MAGIC: u32 = 0x5888_1688;
 pub const ZIP_MAGIC: &[u8; 4] = b"PK\x03\x04";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -23,6 +24,7 @@ pub enum ImageKind {
     Boot,
     VendorBoot,
     Dtbo,
+    Logo,
     Payload,
     Zip,
     Raw,
@@ -38,6 +40,7 @@ impl ImageKind {
             Self::Boot => "boot",
             Self::VendorBoot => "vendor_boot",
             Self::Dtbo => "dtbo",
+            Self::Logo => "logo",
             Self::Payload => "payload",
             Self::Zip => "zip",
             Self::Raw => "raw",
@@ -95,6 +98,12 @@ pub fn detect_kind(src: &ImageSource) -> Result<ImageKind> {
     if head.len() >= 4 && read_u32_le(&head, 0) == DTBO_MAGIC {
         return Ok(ImageKind::Dtbo);
     }
+    if head.len() >= 4 && read_u32_le(&head, 0) == MTK_PART_MAGIC {
+        return Ok(ImageKind::Logo);
+    }
+    if head.len() >= 12 && head[8..12].eq_ignore_ascii_case(b"LOGO") {
+        return Ok(ImageKind::Logo);
+    }
     let ext4_head = read_magic(src, EXT4_MAGIC_OFFSET, 2)?;
     if ext4_head.len() >= 2 && read_u16_le(&ext4_head, 0) == EXT4_SUPER_MAGIC {
         return Ok(ImageKind::Ext4);
@@ -111,4 +120,3 @@ pub fn detect_kind(src: &ImageSource) -> Result<ImageKind> {
     }
     Ok(ImageKind::Raw)
 }
-

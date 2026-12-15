@@ -5,6 +5,7 @@ mod erofs;
 mod ext4;
 mod format;
 mod inspect;
+mod logo;
 mod lp;
 mod mount;
 mod overlay;
@@ -308,6 +309,8 @@ fn run_unpack(
         crate::boot::unpack_boot(image_path, &src, fmt, &out_dir, deep)?;
     } else if kind == ImageKind::Dtbo {
         crate::dtbo::unpack_dtbo(image_path, &src, &out_dir)?;
+    } else if kind == ImageKind::Logo {
+        crate::logo::unpack_logo(image_path, &src, &out_dir)?;
     } else if let Ok(lp_meta) = parse_lp_metadata(&src) {
         unpack_super(image_path, &out_dir, &config_dir, &src, &lp_meta)?;
     } else {

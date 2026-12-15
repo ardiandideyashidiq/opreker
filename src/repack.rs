@@ -98,6 +98,22 @@ pub fn run_repack(
         };
         return crate::dtbo::repack_dtbo(unpacked_dir, &out_path_buf);
     }
+    if config_dir.join("logo.json").is_file() {
+        let out_path_buf = match out_opt {
+            Some(p) => p.to_path_buf(),
+            None => unpacked_dir
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(format!(
+                    "{}-repacked.img",
+                    unpacked_dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("logo")
+                )),
+        };
+        return crate::logo::repack_logo(unpacked_dir, &out_path_buf);
+    }
 
     if !layout_path.exists() && !baseline_path.exists() {
         let state_dir = state_dir_for_mount(unpacked_dir);
@@ -146,8 +162,8 @@ pub fn run_repack(
             }
             let pb = &b.partitions[0];
             let part_dir = unpacked_dir.join(&pb.name);
-            let unmodified = compress_override.is_none()
-                && is_partition_unmodified(&config_dir, &part_dir, pb)?;
+            let unmodified =
+                compress_override.is_none() && is_partition_unmodified(&config_dir, &part_dir, pb)?;
             if unmodified && sparse == b.original_is_sparse {
                 copy_file_fast_verified(baseline_img_path, out_path, Some(&b.original_sha256))?;
                 info!(
@@ -291,9 +307,7 @@ pub fn run_repack(
 
         let all_unchanged = super_layout_unchanged
             && non_empty.len() == b.partitions.len()
-            && non_empty
-                .iter()
-                .all(|p| unmodified_parts.contains(&p.name));
+            && non_empty.iter().all(|p| unmodified_parts.contains(&p.name));
 
         if all_unchanged {
             let (_, baseline_img_path) = baseline_ctx.as_ref().unwrap();
@@ -324,18 +338,19 @@ pub fn run_repack(
         }
     }
 
-    let baseline_open: Option<(File, ImageSource, LpMetadata)> = if let Some((_, ref path)) = baseline_ctx {
-        if !unmodified_parts.is_empty() {
-            let f = File::open(path)?;
-            let src = ImageSource::open(&f)?;
-            let orig_lp = crate::lp::parse_lp_metadata(&src)?;
-            Some((f, src, orig_lp))
+    let baseline_open: Option<(File, ImageSource, LpMetadata)> =
+        if let Some((_, ref path)) = baseline_ctx {
+            if !unmodified_parts.is_empty() {
+                let f = File::open(path)?;
+                let src = ImageSource::open(&f)?;
+                let orig_lp = crate::lp::parse_lp_metadata(&src)?;
+                Some((f, src, orig_lp))
+            } else {
+                None
+            }
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
 
     let part_tmp_dir = out_path
         .parent()
@@ -496,13 +511,7 @@ fn build_erofs_from_manifest(
         for m in manifests {
             if m.path.is_empty() {
                 // Root directory entry "."
-                write_manifest_entry(
-                    &mut writer,
-                    part_dir,
-                    m,
-                    ".",
-                    &mut tar_scratch,
-                )?;
+                write_manifest_entry(&mut writer, part_dir, m, ".", &mut tar_scratch)?;
                 seen_paths.insert(String::new());
                 continue;
             }
@@ -516,7 +525,13 @@ fn build_erofs_from_manifest(
         }
 
         // Also include any user-added files on disk that were not in manifest.json.
-        walk_new_entries(part_dir, part_dir, &seen_paths, &mut writer, &mut tar_scratch)?;
+        walk_new_entries(
+            part_dir,
+            part_dir,
+            &seen_paths,
+            &mut writer,
+            &mut tar_scratch,
+        )?;
 
         // Two 512-byte zero blocks terminate a tar stream.
         writer.write_all(&[0u8; 1024])?;
@@ -621,8 +636,10 @@ fn write_manifest_entry<W: Write>(
 ) -> Result<()> {
     let ftype = m.mode & S_IFMT;
     let payload = if m.hardlink_target.is_some()
-        || matches!(ftype, S_IFDIR | S_IFLNK | S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK)
-    {
+        || matches!(
+            ftype,
+            S_IFDIR | S_IFLNK | S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK
+        ) {
         TarPayload::None
     } else {
         let full_path = part_dir.join(&m.path);
@@ -705,8 +722,10 @@ fn write_tar_entry<W: Write>(
         let n_len = (PREFIX.len() + base.len()).min(100);
         tar_scratch.pax_name_buf[..PREFIX.len()].copy_from_slice(PREFIX);
         let base_copy = n_len - PREFIX.len();
-        tar_scratch.pax_name_buf[PREFIX.len()..n_len].copy_from_slice(&base.as_bytes()[..base_copy]);
-        let pax_name = std::str::from_utf8(&tar_scratch.pax_name_buf[..n_len]).unwrap_or("PaxHeaders/x");
+        tar_scratch.pax_name_buf[PREFIX.len()..n_len]
+            .copy_from_slice(&base.as_bytes()[..base_copy]);
+        let pax_name =
+            std::str::from_utf8(&tar_scratch.pax_name_buf[..n_len]).unwrap_or("PaxHeaders/x");
         write_ustar_header(
             writer,
             pax_name,
@@ -728,7 +747,10 @@ fn write_tar_entry<W: Write>(
     }
 
     let (devmajor, devminor) = if let Some(rdev) = m.rdev {
-        ((rdev >> 8) & 0xfff, (rdev & 0xff) | ((rdev >> 12) & 0xfff00))
+        (
+            (rdev >> 8) & 0xfff,
+            (rdev & 0xff) | ((rdev >> 12) & 0xfff00),
+        )
     } else {
         (0, 0)
     };
@@ -929,9 +951,18 @@ fn run_lpmake(
 
     let mut cmd = Command::new("lpmake");
     cmd.arg(format!("--device-size={}", bdev.size))
-        .arg(format!("--metadata-size={}", lp_meta.geometry.metadata_max_size))
-        .arg(format!("--metadata-slots={}", lp_meta.geometry.metadata_slot_count))
-        .arg(format!("--block-size={}", lp_meta.geometry.logical_block_size))
+        .arg(format!(
+            "--metadata-size={}",
+            lp_meta.geometry.metadata_max_size
+        ))
+        .arg(format!(
+            "--metadata-slots={}",
+            lp_meta.geometry.metadata_slot_count
+        ))
+        .arg(format!(
+            "--block-size={}",
+            lp_meta.geometry.logical_block_size
+        ))
         .arg(format!("--alignment={}", bdev.alignment))
         .arg(format!("--alignment-offset={}", bdev.alignment_offset))
         .arg(format!("--super-name={}", bdev.partition_name));
@@ -1190,7 +1221,9 @@ fn build_erofs_from_overlay(
                 .parent()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            selinux_by_parent.entry(parent).or_insert_with(|| ctx.clone());
+            selinux_by_parent
+                .entry(parent)
+                .or_insert_with(|| ctx.clone());
         }
     }
     for m in &manifests {
@@ -1199,7 +1232,9 @@ fn build_erofs_from_overlay(
                 .parent()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            selinux_by_parent.entry(parent).or_insert_with(|| ctx.clone());
+            selinux_by_parent
+                .entry(parent)
+                .or_insert_with(|| ctx.clone());
         }
     }
 
@@ -1234,7 +1269,10 @@ fn build_erofs_from_overlay(
         let mut key_buf = String::with_capacity(128);
 
         for orig_m in &manifests {
-            if has_delta_dir && !orig_m.path.is_empty() && is_hidden_in_backing(part_delta, &orig_m.path) {
+            if has_delta_dir
+                && !orig_m.path.is_empty()
+                && is_hidden_in_backing(part_delta, &orig_m.path)
+            {
                 continue;
             }
 
@@ -1303,11 +1341,24 @@ fn build_erofs_from_overlay(
                 m_mut.mtime_nsec = md.mtime_nsec().max(0) as u32;
                 if md.is_dir() {
                     m_mut.mode = S_IFDIR | (m_mut.mode & 0o7777);
-                    write_tar_entry(&mut writer, m_mut, tar_path, TarPayload::None, &mut tar_scratch)?;
+                    write_tar_entry(
+                        &mut writer,
+                        m_mut,
+                        tar_path,
+                        TarPayload::None,
+                        &mut tar_scratch,
+                    )?;
                 } else if md.is_symlink() {
                     m_mut.mode = S_IFLNK | 0o777;
-                    m_mut.symlink_target = Some(fs::read_link(&delta_entry)?.to_string_lossy().into_owned());
-                    write_tar_entry(&mut writer, m_mut, tar_path, TarPayload::None, &mut tar_scratch)?;
+                    m_mut.symlink_target =
+                        Some(fs::read_link(&delta_entry)?.to_string_lossy().into_owned());
+                    write_tar_entry(
+                        &mut writer,
+                        m_mut,
+                        tar_path,
+                        TarPayload::None,
+                        &mut tar_scratch,
+                    )?;
                 } else {
                     m_mut.mode = S_IFREG | (m_mut.mode & 0o7777);
                     m_mut.size = md.len();
@@ -1323,8 +1374,10 @@ fn build_erofs_from_overlay(
             } else {
                 let ftype = m.mode & S_IFMT;
                 let payload = if m.hardlink_target.is_some()
-                    || matches!(ftype, S_IFDIR | S_IFLNK | S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK)
-                {
+                    || matches!(
+                        ftype,
+                        S_IFDIR | S_IFLNK | S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK
+                    ) {
                     TarPayload::None
                 } else {
                     erofs_out.clear();
@@ -1399,7 +1452,9 @@ fn walk_delta_new_entries<W: Write>(
         let meta = fs::symlink_metadata(&path)?;
 
         if !seen.contains(&rel) {
-            let ov = delta_meta.overrides.get(&DeltaMetadata::key(part_name, &rel));
+            let ov = delta_meta
+                .overrides
+                .get(&DeltaMetadata::key(part_name, &rel));
             let perm = ov
                 .and_then(|o| o.mode)
                 .unwrap_or_else(|| (meta.permissions().mode() as u16) & 0o7777);
@@ -1458,7 +1513,10 @@ fn walk_delta_new_entries<W: Write>(
     Ok(())
 }
 
-fn inherit_selinux_xattr(rel: &str, selinux_by_parent: &HashMap<String, String>) -> Vec<XattrEntry> {
+fn inherit_selinux_xattr(
+    rel: &str,
+    selinux_by_parent: &HashMap<String, String>,
+) -> Vec<XattrEntry> {
     let mut cur = Path::new(rel);
     while let Some(parent) = cur.parent() {
         let p_str = parent.to_string_lossy();
