@@ -1,9 +1,10 @@
 use crate::boot::unpack_boot;
 use crate::format::{BOOT_MAGIC, VENDOR_BOOT_MAGIC};
 use crate::sparse::ImageSource;
+use crate::util::temp::TempDir;
+use crate::util::zip_util::{find_ramdisk_dir, read_zip_entry, set_exec_mode};
 use anyhow::{Context, Result, anyhow, bail};
 use std::fs::{self, File};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use tracing::info;
 use zip::ZipArchive;
@@ -34,18 +35,6 @@ pub struct KsuPatchReport {
     pub output_path: PathBuf,
     pub kmi: Option<String>,
     pub already_patched: bool,
-}
-
-fn read_zip_entry(archive: &mut ZipArchive<File>, name: &str) -> Result<Option<Vec<u8>>> {
-    match archive.by_name(name) {
-        Ok(mut f) => {
-            let mut buf = Vec::with_capacity(f.size() as usize);
-            f.read_to_end(&mut buf)?;
-            Ok(Some(buf))
-        }
-        Err(zip::result::ZipError::FileNotFound) => Ok(None),
-        Err(e) => Err(e.into()),
-    }
 }
 
 /// Attempts to extract `X.Y` kernel version from `Linux version X.Y.Z-...` in `kernel` bytes.
@@ -151,33 +140,6 @@ fn resolve_ksu_assets(
     Ok((ksu_init, kernelsu_ko))
 }
 
-fn find_ramdisk_dir(work_dir: &Path) -> Result<PathBuf> {
-    let direct = work_dir.join("ramdisk");
-    if !direct.is_dir() {
-        bail!("boot image has no extracted ramdisk directory");
-    }
-    if direct.join("init").exists()
-        || (!direct.join("vendor").is_dir() && !direct.join("vendor_0").is_dir())
-    {
-        return Ok(direct);
-    }
-    if direct.join("vendor").is_dir() {
-        return Ok(direct.join("vendor"));
-    }
-    Ok(direct.join("vendor_0"))
-}
-
-fn set_exec_mode(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
-}
-
 /// Patches a boot/init_boot/vendor_boot image with KernelSU LKM (`ksuinit` + `kernelsu.ko`).
 pub fn run_ksu_patch(
     boot_img: &Path,
@@ -201,76 +163,63 @@ pub fn run_ksu_patch(
         }
     };
 
-    let work_dir = std::env::temp_dir().join(format!(
-        "opreker_ksu_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let _ = fs::remove_dir_all(&work_dir);
-    fs::create_dir_all(&work_dir)?;
+    let work = TempDir::new("opreker_ksu")?;
+    let work_dir = work.path();
 
-    let res = (|| -> Result<KsuPatchReport> {
-        let fmt = if raw_boot.starts_with(VENDOR_BOOT_MAGIC) {
-            "vendor_boot"
-        } else if raw_boot.starts_with(BOOT_MAGIC) {
-            "boot"
-        } else {
-            bail!("unsupported boot image format for {}", boot_img.display());
-        };
+    let fmt = if raw_boot.starts_with(VENDOR_BOOT_MAGIC) {
+        "vendor_boot"
+    } else if raw_boot.starts_with(BOOT_MAGIC) {
+        "boot"
+    } else {
+        bail!("unsupported boot image format for {}", boot_img.display());
+    };
 
-        let file = File::open(boot_img)?;
-        let src = ImageSource::open(&file)?;
-        unpack_boot(boot_img, &src, fmt, &work_dir, true)?;
+    let file = File::open(boot_img)?;
+    let src = ImageSource::open(&file)?;
+    unpack_boot(boot_img, &src, fmt, &work_dir, true)?;
 
-        let kernel_path = work_dir.join("boot").join("kernel");
-        let detected_kmi = if kernel_path.is_file() {
-            let kernel = fs::read(&kernel_path)?;
-            detect_kmi_from_kernel(&kernel)
-        } else {
-            None
-        };
+    let kernel_path = work_dir.join("boot").join("kernel");
+    let detected_kmi = if kernel_path.is_file() {
+        let kernel = fs::read(&kernel_path)?;
+        detect_kmi_from_kernel(&kernel)
+    } else {
+        None
+    };
 
-        let (ksu_init, kernelsu_ko) = resolve_ksu_assets(opts, detected_kmi.as_deref())?;
-        let ramdisk_dir = find_ramdisk_dir(&work_dir)?;
+    let (ksu_init, kernelsu_ko) = resolve_ksu_assets(opts, detected_kmi.as_deref())?;
+    let ramdisk_dir = find_ramdisk_dir(&work_dir)?;
 
-        if ramdisk_dir.join(".backup").join(".magisk").exists() {
-            bail!("cannot patch a Magisk-patched image with KernelSU");
-        }
+    if ramdisk_dir.join(".backup").join(".magisk").exists() {
+        bail!("cannot patch a Magisk-patched image with KernelSU");
+    }
 
-        let ko_path = ramdisk_dir.join("kernelsu.ko");
-        let already_patched = ko_path.exists();
-        let init_path = ramdisk_dir.join("init");
-        let init_real_path = ramdisk_dir.join("init.real");
+    let ko_path = ramdisk_dir.join("kernelsu.ko");
+    let already_patched = ko_path.exists();
+    let init_path = ramdisk_dir.join("init");
+    let init_real_path = ramdisk_dir.join("init.real");
 
-        if !already_patched && init_path.exists() {
-            fs::rename(&init_path, &init_real_path)?;
-        }
+    if !already_patched && init_path.exists() {
+        fs::rename(&init_path, &init_real_path)?;
+    }
 
-        fs::write(&init_path, &ksu_init)?;
-        set_exec_mode(&init_path)?;
-        fs::write(&ko_path, &kernelsu_ko)?;
-        set_exec_mode(&ko_path)?;
+    fs::write(&init_path, &ksu_init)?;
+    set_exec_mode(&init_path, 0o755)?;
+    fs::write(&ko_path, &kernelsu_ko)?;
+    set_exec_mode(&ko_path, 0o755)?;
 
-        crate::boot::repack_boot(&work_dir, &out_path)?;
-        let effective_kmi = opts.kmi.clone().or(detected_kmi);
-        info!(
-            out = %out_path.display(),
-            kmi = ?effective_kmi,
-            already_patched,
-            "kernelsu.patch.complete"
-        );
-        Ok(KsuPatchReport {
-            output_path: out_path,
-            kmi: effective_kmi,
-            already_patched,
-        })
-    })();
-
-    let _ = fs::remove_dir_all(&work_dir);
-    res
+    crate::boot::repack_boot(&work_dir, &out_path)?;
+    let effective_kmi = opts.kmi.clone().or(detected_kmi);
+    info!(
+        out = %out_path.display(),
+        kmi = ?effective_kmi,
+        already_patched,
+        "kernelsu.patch.complete"
+    );
+    Ok(KsuPatchReport {
+        output_path: out_path,
+        kmi: effective_kmi,
+        already_patched,
+    })
 }
 
 #[cfg(test)]

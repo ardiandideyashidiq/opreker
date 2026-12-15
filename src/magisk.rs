@@ -3,9 +3,10 @@ use crate::format::{BOOT_MAGIC, VENDOR_BOOT_MAGIC};
 use crate::fstab::run_patch_fstab;
 use crate::ramdisk::{Compression, compress};
 use crate::sparse::ImageSource;
+use crate::util::temp::TempDir;
+use crate::util::zip_util::{find_ramdisk_dir, read_zip_entry, set_exec_mode};
 use anyhow::{Context, Result, anyhow, bail};
 use std::fs::{self, File};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use tracing::info;
 use zip::ZipArchive;
@@ -95,18 +96,6 @@ fn sha1_hex(data: &[u8]) -> String {
         "{:08x}{:08x}{:08x}{:08x}{:08x}",
         h[0], h[1], h[2], h[3], h[4]
     )
-}
-
-fn read_zip_entry(archive: &mut ZipArchive<File>, name: &str) -> Result<Option<Vec<u8>>> {
-    match archive.by_name(name) {
-        Ok(mut f) => {
-            let mut buf = Vec::with_capacity(f.size() as usize);
-            f.read_to_end(&mut buf)?;
-            Ok(Some(buf))
-        }
-        Err(zip::result::ZipError::FileNotFound) => Ok(None),
-        Err(e) => Err(e.into()),
-    }
 }
 
 fn extract_magisk_payloads(apk_path: &Path, arch: &str, is_64bit: bool) -> Result<MagiskPayloads> {
@@ -208,33 +197,6 @@ pub fn apply_kernel_hexpatches(kernel: &mut [u8]) -> usize {
     total
 }
 
-fn find_ramdisk_dir(work_dir: &Path) -> Result<PathBuf> {
-    let direct = work_dir.join("ramdisk");
-    if !direct.is_dir() {
-        bail!("boot image has no extracted ramdisk directory");
-    }
-    if direct.join("init").exists()
-        || !direct.join("vendor").is_dir() && !direct.join("vendor_0").is_dir()
-    {
-        return Ok(direct);
-    }
-    if direct.join("vendor").is_dir() {
-        return Ok(direct.join("vendor"));
-    }
-    Ok(direct.join("vendor_0"))
-}
-
-fn set_exec_mode(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o750))?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
-}
-
 /// Patches `boot_img` with Magisk binaries from `magisk_apk` in pure Rust.
 pub fn run_magisk_patch(
     boot_img: &Path,
@@ -261,95 +223,82 @@ pub fn run_magisk_patch(
         }
     };
 
-    let work_dir = std::env::temp_dir().join(format!(
-        "opreker_magisk_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let _ = fs::remove_dir_all(&work_dir);
-    fs::create_dir_all(&work_dir)?;
+    let work = TempDir::new("opreker_magisk")?;
+    let work_dir = work.path();
 
-    let res = (|| -> Result<MagiskPatchReport> {
-        let fmt = if raw_boot.starts_with(VENDOR_BOOT_MAGIC) {
-            "vendor_boot"
-        } else if raw_boot.starts_with(BOOT_MAGIC) {
-            "boot"
-        } else {
-            bail!("unsupported boot image format for {}", boot_img.display());
-        };
+    let fmt = if raw_boot.starts_with(VENDOR_BOOT_MAGIC) {
+        "vendor_boot"
+    } else if raw_boot.starts_with(BOOT_MAGIC) {
+        "boot"
+    } else {
+        bail!("unsupported boot image format for {}", boot_img.display());
+    };
 
-        let file = File::open(boot_img)?;
-        let src = ImageSource::open(&file)?;
-        unpack_boot(boot_img, &src, fmt, &work_dir, true)?;
+    let file = File::open(boot_img)?;
+    let src = ImageSource::open(&file)?;
+    unpack_boot(boot_img, &src, fmt, &work_dir, true)?;
 
-        let ramdisk_dir = find_ramdisk_dir(&work_dir)?;
-        let backup_dir = ramdisk_dir.join(".backup");
-        fs::create_dir_all(&backup_dir)?;
+    let ramdisk_dir = find_ramdisk_dir(&work_dir)?;
+    let backup_dir = ramdisk_dir.join(".backup");
+    fs::create_dir_all(&backup_dir)?;
 
-        let init_path = ramdisk_dir.join("init");
-        let backup_init = backup_dir.join("init");
-        if init_path.is_file() && !backup_init.exists() {
-            fs::copy(&init_path, &backup_init)?;
+    let init_path = ramdisk_dir.join("init");
+    let backup_init = backup_dir.join("init");
+    if init_path.is_file() && !backup_init.exists() {
+        fs::copy(&init_path, &backup_init)?;
+    }
+
+    let magisk_cfg = format!(
+        "KEEPVERITY={}\nKEEPFORCEENCRYPT={}\nRECOVERYMODE={}\nSHA1={sha1}\n",
+        opts.keep_verity, opts.keep_force_encrypt, opts.recovery_mode
+    );
+    fs::write(backup_dir.join(".magisk"), magisk_cfg)?;
+
+    fs::write(&init_path, &payloads.magiskinit)?;
+    set_exec_mode(&init_path, 0o750)?;
+
+    let sbin_dir = ramdisk_dir.join("overlay.d").join("sbin");
+    fs::create_dir_all(&sbin_dir)?;
+    if let Some(b) = &payloads.magisk32_xz {
+        fs::write(sbin_dir.join("magisk32.xz"), b)?;
+    }
+    if let Some(b) = &payloads.magisk64_xz {
+        fs::write(sbin_dir.join("magisk64.xz"), b)?;
+    }
+    if let Some(b) = &payloads.stub_xz {
+        fs::write(sbin_dir.join("stub.xz"), b)?;
+    }
+
+    let mut fstab_lines_patched = 0usize;
+    if !opts.keep_verity || !opts.keep_force_encrypt {
+        let fstab_report =
+            run_patch_fstab(&ramdisk_dir, !opts.keep_verity, !opts.keep_force_encrypt)?;
+        fstab_lines_patched += fstab_report.lines_modified;
+    }
+
+    let mut kernel_patches_applied = 0usize;
+    let kernel_path = work_dir.join("boot").join("kernel");
+    if kernel_path.is_file() {
+        let mut kernel = fs::read(&kernel_path)?;
+        kernel_patches_applied = apply_kernel_hexpatches(&mut kernel);
+        if kernel_patches_applied > 0 {
+            fs::write(&kernel_path, &kernel)?;
         }
+    }
 
-        let magisk_cfg = format!(
-            "KEEPVERITY={}\nKEEPFORCEENCRYPT={}\nRECOVERYMODE={}\nSHA1={sha1}\n",
-            opts.keep_verity, opts.keep_force_encrypt, opts.recovery_mode
-        );
-        fs::write(backup_dir.join(".magisk"), magisk_cfg)?;
-
-        fs::write(&init_path, &payloads.magiskinit)?;
-        set_exec_mode(&init_path)?;
-
-        let sbin_dir = ramdisk_dir.join("overlay.d").join("sbin");
-        fs::create_dir_all(&sbin_dir)?;
-        if let Some(b) = &payloads.magisk32_xz {
-            fs::write(sbin_dir.join("magisk32.xz"), b)?;
-        }
-        if let Some(b) = &payloads.magisk64_xz {
-            fs::write(sbin_dir.join("magisk64.xz"), b)?;
-        }
-        if let Some(b) = &payloads.stub_xz {
-            fs::write(sbin_dir.join("stub.xz"), b)?;
-        }
-
-        let mut fstab_lines_patched = 0usize;
-        if !opts.keep_verity || !opts.keep_force_encrypt {
-            let fstab_report =
-                run_patch_fstab(&ramdisk_dir, !opts.keep_verity, !opts.keep_force_encrypt)?;
-            fstab_lines_patched += fstab_report.lines_modified;
-        }
-
-        let mut kernel_patches_applied = 0usize;
-        let kernel_path = work_dir.join("boot").join("kernel");
-        if kernel_path.is_file() {
-            let mut kernel = fs::read(&kernel_path)?;
-            kernel_patches_applied = apply_kernel_hexpatches(&mut kernel);
-            if kernel_patches_applied > 0 {
-                fs::write(&kernel_path, &kernel)?;
-            }
-        }
-
-        crate::boot::repack_boot(&work_dir, &out_path)?;
-        info!(
-            out = %out_path.display(),
-            kernel_patches = kernel_patches_applied,
-            fstab_lines = fstab_lines_patched,
-            "magisk.patch.complete"
-        );
-        Ok(MagiskPatchReport {
-            output_path: out_path,
-            kernel_patches_applied,
-            fstab_lines_patched,
-            sha1,
-        })
-    })();
-
-    let _ = fs::remove_dir_all(&work_dir);
-    res
+    crate::boot::repack_boot(&work_dir, &out_path)?;
+    info!(
+        out = %out_path.display(),
+        kernel_patches = kernel_patches_applied,
+        fstab_lines = fstab_lines_patched,
+        "magisk.patch.complete"
+    );
+    Ok(MagiskPatchReport {
+        output_path: out_path,
+        kernel_patches_applied,
+        fstab_lines_patched,
+        sha1,
+    })
 }
 
 #[cfg(test)]

@@ -35,10 +35,7 @@ const SIZE_OF_RESERVED: usize = 3;
 const SIZE_OF_DIR_ENTRY: usize = 11;
 const F2FS_SLOT_LEN: usize = 8;
 
-const S_IFMT: u16 = 0o170000;
-const S_IFLNK: u16 = 0o120000;
-const S_IFREG: u16 = 0o100000;
-const S_IFDIR: u16 = 0o040000;
+use crate::util::posix::{S_IFLNK, S_IFMT, S_IFREG};
 
 const F2FS_FT_REG_FILE: u8 = 1;
 const F2FS_FT_DIR: u8 = 2;

@@ -7,10 +7,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use tracing::info;
 
-const S_IFMT: u16 = 0o170000;
-const S_IFDIR: u16 = 0o040000;
-const S_IFREG: u16 = 0o100000;
-const S_IFLNK: u16 = 0o120000;
+use crate::util::posix::{S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 
 const BLOCK_SIZE: usize = 4096;
 const INODE_SIZE: usize = 256;

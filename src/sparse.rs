@@ -538,22 +538,10 @@ mod tests {
     }
 }
 
-/// Converts a sparse (or raw) image into a raw image in pure Rust (`simg2img`).
-pub fn run_simg2img(input: &Path, out_path: &Path) -> Result<u64> {
-    use std::io::{BufWriter, Write};
-
-    let file = File::open(input).with_context(|| format!("failed to open {}", input.display()))?;
-    let src = ImageSource::open(&file)?;
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, File::create(out_path)?);
-    let total = src.len();
+/// Writes a single `ImageChunk` (`Raw`, `Fill`, or `Zero`) to `writer`.
+pub fn write_chunk<W: std::io::Write>(writer: &mut W, chunk: ImageChunk<'_>) -> Result<()> {
     const ZEROS: [u8; 65536] = [0u8; 65536];
-
-    src.visit_range(0, total, |chunk| match chunk {
+    match chunk {
         ImageChunk::Raw(bytes) => Ok(writer.write_all(bytes)?),
         ImageChunk::Fill {
             val,
@@ -580,7 +568,35 @@ pub fn run_simg2img(input: &Path, out_path: &Path) -> Result<u64> {
             }
             Ok(())
         }
-    })?;
+    }
+}
+
+impl ImageSource {
+    /// Streams `[offset..offset+len]` from this image into `writer`.
+    pub fn copy_range_to<W: std::io::Write>(
+        &self,
+        offset: u64,
+        len: u64,
+        writer: &mut W,
+    ) -> Result<()> {
+        self.visit_range(offset, len, |chunk| write_chunk(writer, chunk))
+    }
+}
+
+/// Converts a sparse (or raw) image into a raw image in pure Rust (`simg2img`).
+pub fn run_simg2img(input: &Path, out_path: &Path) -> Result<u64> {
+    use std::io::{BufWriter, Write};
+
+    let file = File::open(input).with_context(|| format!("failed to open {}", input.display()))?;
+    let src = ImageSource::open(&file)?;
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, File::create(out_path)?);
+    let total = src.len();
+    src.copy_range_to(0, total, &mut writer)?;
     writer.flush()?;
     Ok(total)
 }

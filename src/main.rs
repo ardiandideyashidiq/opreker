@@ -36,6 +36,7 @@ mod sparse;
 mod splash;
 mod squashfs;
 mod unzip;
+mod util;
 mod vendor_fmt;
 
 use crate::baseline::{
@@ -587,7 +588,15 @@ fn main() -> Result<()> {
                 keep_force_encrypt,
                 recovery_mode,
             };
-            magisk::run_magisk_patch(&boot, &apk, out.as_deref(), &opts).map(|_| ())
+            let r = magisk::run_magisk_patch(&boot, &apk, out.as_deref(), &opts)?;
+            info!(
+                out = %r.output_path.display(),
+                kernel_patches = r.kernel_patches_applied,
+                fstab_lines = r.fstab_lines_patched,
+                sha1 = %r.sha1,
+                "magisk-patch.done"
+            );
+            Ok(())
         }
         Commands::KsuPatch {
             boot,
@@ -605,7 +614,14 @@ fn main() -> Result<()> {
                 kmi,
                 arch,
             };
-            kernelsu::run_ksu_patch(&boot, out.as_deref(), &opts).map(|_| ())
+            let r = kernelsu::run_ksu_patch(&boot, out.as_deref(), &opts)?;
+            info!(
+                out = %r.output_path.display(),
+                kmi = ?r.kmi,
+                already_patched = r.already_patched,
+                "ksu-patch.done"
+            );
+            Ok(())
         }
         Commands::Te2Cil { input, out } => selinux::run_te2cil(&input, out.as_deref()),
         Commands::TrimRaw { image, align } => merge::run_trim_raw(&image, align).map(|_| ()),

@@ -67,133 +67,49 @@ pub fn run_repack(
     let baseline_path = config_dir.join("baseline.json");
     let compress = compress_override.unwrap_or("lz4");
 
-    if config_dir.join("boot.json").is_file() {
-        let out_path_buf = match out_opt {
-            Some(p) => p.to_path_buf(),
-            None => unpacked_dir
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(format!(
-                    "{}-repacked.img",
-                    unpacked_dir
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("boot")
-                )),
-        };
-        return crate::boot::repack_boot(unpacked_dir, &out_path_buf);
-    }
-    if config_dir.join("dtbo.json").is_file() {
-        let out_path_buf = match out_opt {
-            Some(p) => p.to_path_buf(),
-            None => unpacked_dir
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(format!(
-                    "{}-repacked.img",
-                    unpacked_dir
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("dtbo")
-                )),
-        };
-        return crate::dtbo::repack_dtbo(unpacked_dir, &out_path_buf);
-    }
-    if config_dir.join("logo.json").is_file() {
-        let out_path_buf = match out_opt {
-            Some(p) => p.to_path_buf(),
-            None => unpacked_dir
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(format!(
-                    "{}-repacked.img",
-                    unpacked_dir
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("logo")
-                )),
-        };
-        return crate::logo::repack_logo(unpacked_dir, &out_path_buf);
-    }
-    if config_dir.join("kdz.json").is_file() {
-        let out_path_buf = match out_opt {
-            Some(p) => p.to_path_buf(),
-            None => unpacked_dir
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(format!(
-                    "{}-repacked.kdz",
-                    unpacked_dir
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("firmware")
-                )),
-        };
-        return crate::kdz::repack_kdz(unpacked_dir, &out_path_buf);
-    }
-    if config_dir.join("dz.json").is_file() {
-        let out_path_buf = match out_opt {
-            Some(p) => p.to_path_buf(),
-            None => unpacked_dir
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(format!(
-                    "{}-repacked.dz",
-                    unpacked_dir
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("firmware")
-                )),
-        };
-        return crate::kdz::repack_dz(unpacked_dir, &out_path_buf);
-    }
-    if config_dir.join("amlogic.json").is_file() {
-        let out_path_buf = match out_opt {
-            Some(p) => p.to_path_buf(),
-            None => unpacked_dir
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(format!(
-                    "{}-repacked.img",
-                    unpacked_dir
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("amlogic")
-                )),
-        };
-        return crate::amlogic::repack_amlogic(unpacked_dir, &out_path_buf);
-    }
-    if config_dir.join("rockchip.json").is_file() {
-        let out_path_buf = match out_opt {
-            Some(p) => p.to_path_buf(),
-            None => unpacked_dir
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(format!(
-                    "{}-repacked.img",
-                    unpacked_dir
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("rockchip")
-                )),
-        };
-        return crate::rockchip::repack_rockchip(unpacked_dir, &out_path_buf);
-    }
-    if config_dir.join("romfs.json").is_file() {
-        let out_path_buf = match out_opt {
-            Some(p) => p.to_path_buf(),
-            None => unpacked_dir
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(format!(
-                    "{}-repacked.img",
-                    unpacked_dir
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("romfs")
-                )),
-        };
-        return crate::romfs::repack_romfs(unpacked_dir, &out_path_buf);
+    type ConfigRepacker = (
+        &'static str,
+        &'static str,
+        &'static str,
+        fn(&Path, &Path) -> Result<()>,
+    );
+    const CONFIG_REPACKERS: &[ConfigRepacker] = &[
+        ("boot.json", "boot", "img", crate::boot::repack_boot),
+        ("dtbo.json", "dtbo", "img", crate::dtbo::repack_dtbo),
+        ("logo.json", "logo", "img", crate::logo::repack_logo),
+        ("kdz.json", "firmware", "kdz", crate::kdz::repack_kdz),
+        ("dz.json", "firmware", "dz", crate::kdz::repack_dz),
+        (
+            "amlogic.json",
+            "amlogic",
+            "img",
+            crate::amlogic::repack_amlogic,
+        ),
+        (
+            "rockchip.json",
+            "rockchip",
+            "img",
+            crate::rockchip::repack_rockchip,
+        ),
+        ("romfs.json", "romfs", "img", crate::romfs::repack_romfs),
+    ];
+    for &(cfg_file, fallback_stem, ext, repack_fn) in CONFIG_REPACKERS {
+        if config_dir.join(cfg_file).is_file() {
+            let out_path_buf = match out_opt {
+                Some(p) => p.to_path_buf(),
+                None => unpacked_dir
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(format!(
+                        "{}-repacked.{ext}",
+                        unpacked_dir
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(fallback_stem)
+                    )),
+            };
+            return repack_fn(unpacked_dir, &out_path_buf);
+        }
     }
 
     if !layout_path.exists() && !baseline_path.exists() {

@@ -1,4 +1,4 @@
-use crate::sparse::{ImageChunk, ImageSource, read_u32_le, read_u64_le};
+use crate::sparse::{ImageSource, read_u32_le, read_u64_le};
 use anyhow::{Result, bail};
 use serde::Serialize;
 use serde_json::Value;
@@ -18,32 +18,7 @@ fn write_source_range<W: Write>(
     len: u64,
     writer: &mut W,
 ) -> Result<()> {
-    const ZEROS: [u8; 65536] = [0u8; 65536];
-    src.visit_range(offset, len, |chunk| match chunk {
-        ImageChunk::Raw(bytes) => Ok(writer.write_all(bytes)?),
-        ImageChunk::Fill { val, phase, len } => {
-            let le = val.to_le_bytes();
-            let mut pat = [0u8; 4096];
-            for (i, b) in pat.iter_mut().enumerate() {
-                *b = le[(phase + i) % 4];
-            }
-            let mut rem = len;
-            while rem > 0 {
-                let n = (rem as usize).min(pat.len());
-                writer.write_all(&pat[..n])?;
-                rem -= n as u64;
-            }
-            Ok(())
-        }
-        ImageChunk::Zero(mut rem) => {
-            while rem > 0 {
-                let n = (rem as usize).min(ZEROS.len());
-                writer.write_all(&ZEROS[..n])?;
-                rem -= n as u64;
-            }
-            Ok(())
-        }
-    })
+    src.copy_range_to(offset, len, writer)
 }
 
 fn sanitize_name(raw: &str) -> String {

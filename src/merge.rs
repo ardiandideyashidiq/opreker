@@ -1,4 +1,4 @@
-use crate::sparse::{ImageChunk, ImageSource};
+use crate::sparse::ImageSource;
 use anyhow::{Context, Result, anyhow, bail};
 use std::cmp::Ordering;
 use std::fs::{self, File};
@@ -92,31 +92,13 @@ fn write_zeros<W: Write>(writer: &mut W, mut bytes: u64) -> Result<()> {
     Ok(())
 }
 
-fn write_fill<W: Write>(writer: &mut W, val: u32, phase: usize, mut len: u64) -> Result<()> {
-    let le = val.to_le_bytes();
-    let mut pat = [0u8; 4096];
-    for (i, b) in pat.iter_mut().enumerate() {
-        *b = le[(phase + i) % 4];
-    }
-    while len > 0 {
-        let n = (len as usize).min(pat.len());
-        writer.write_all(&pat[..n])?;
-        len -= n as u64;
-    }
-    Ok(())
-}
-
 fn stream_image_source<W: Write>(path: &Path, writer: &mut W) -> Result<u64> {
     let mut file =
         File::open(path).with_context(|| format!("failed to open segment {}", path.display()))?;
     let src = ImageSource::open(&file)?;
     if src.is_sparse() {
         let total = src.len();
-        src.visit_range(0, total, |chunk| match chunk {
-            ImageChunk::Raw(bytes) => Ok(writer.write_all(bytes)?),
-            ImageChunk::Fill { val, phase, len } => write_fill(writer, val, phase, len),
-            ImageChunk::Zero(len) => write_zeros(writer, len),
-        })?;
+        src.copy_range_to(0, total, writer)?;
         Ok(total)
     } else {
         Ok(io::copy(&mut file, writer)?)

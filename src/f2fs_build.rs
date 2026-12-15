@@ -23,10 +23,7 @@ const DENTRY_SIZE: usize = 11;
 const DENTRY_NAME_OFF: usize = DENTRY_ARRAY_OFF + NR_DENTRY_IN_BLOCK * DENTRY_SIZE; // 2384
 const F2FS_SLOT_LEN: usize = 8;
 
-const S_IFMT: u16 = 0o170000;
-const S_IFDIR: u16 = 0o040000;
-const S_IFREG: u16 = 0o100000;
-const S_IFLNK: u16 = 0o120000;
+use crate::util::posix::{S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 
 fn dir_file_type(mode: u16) -> u8 {
     match mode & S_IFMT {
