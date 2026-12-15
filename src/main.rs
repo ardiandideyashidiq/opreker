@@ -13,6 +13,7 @@ mod inspect;
 mod kdz;
 mod logo;
 mod lp;
+mod merge;
 mod mount;
 mod ofp;
 mod overlay;
@@ -189,6 +190,27 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         include_untrusted: bool,
     },
+    /// Merge split super/sparsechunk segments (e.g. super.img.0, super_sparsechunk.0) into one image
+    MergeSuper {
+        /// Directory containing split segments, or path to one segment file
+        target: PathBuf,
+        /// Output image path (defaults to <dir>/super.img or <prefix>.img)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Delete source segment files after a successful merge
+        #[arg(long, default_value_t = false)]
+        delete_sources: bool,
+    },
+    /// Merge Qualcomm split partition images referenced by rawprogram*.xml
+    MergeQcom {
+        /// Path to rawprogram*.xml
+        xml: PathBuf,
+        /// Partition prefix (e.g. userdata, system, vendor)
+        partition: String,
+        /// Output directory or image file path (defaults to <xml_dir>/<partition>.img)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -291,6 +313,16 @@ fn main() -> Result<()> {
             selinux::run_selinux_audit(&log, &out_dir, apply.as_deref(), include_untrusted)
                 .map(|_| ())
         }
+        Commands::MergeSuper {
+            target,
+            out,
+            delete_sources,
+        } => merge::run_merge_super(&target, out.as_deref(), delete_sources).map(|_| ()),
+        Commands::MergeQcom {
+            xml,
+            partition,
+            out,
+        } => merge::run_merge_qcom(&xml, &partition, out.as_deref()).map(|_| ()),
     }
 }
 
