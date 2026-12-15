@@ -5,6 +5,7 @@ mod mount;
 mod overlay;
 mod repack;
 mod sparse;
+mod unzip;
 
 use crate::baseline::{
     BaselineMetadata, PartitionBaseline, compute_partition_baseline, save_baseline_image_and_hash,
@@ -99,6 +100,20 @@ enum Commands {
         /// Mountpoint directory
         mountpoint: PathBuf,
     },
+    /// Extract a ZIP archive in parallel using pure Rust
+    Unzip {
+        /// Path to .zip archive
+        archive: PathBuf,
+        /// Output directory (defaults to <archive_stem> next to the archive)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Number of rayon worker threads (defaults to all logical CPUs)
+        #[arg(short, long)]
+        jobs: Option<usize>,
+        /// Skip CRC32 verification for maximum extraction speed
+        #[arg(long, default_value_t = false)]
+        no_verify: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -164,6 +179,12 @@ fn main() -> Result<()> {
             discard,
         } => mount::run_umount(&mountpoint, discard),
         Commands::Status { mountpoint } => mount::run_status(&mountpoint),
+        Commands::Unzip {
+            archive,
+            out,
+            jobs,
+            no_verify,
+        } => unzip::run_unzip(&archive, out.as_deref(), jobs, no_verify),
     }
 }
 
