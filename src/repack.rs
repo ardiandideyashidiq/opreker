@@ -31,7 +31,7 @@ const S_IFIFO: u16 = 0o010000;
 
 pub fn run_repack(
     unpacked_dir: &Path,
-    out_path: &Path,
+    out_opt: Option<&Path>,
     compress_override: Option<&str>,
     sparse_override: Option<bool>,
     keep_partitions: bool,
@@ -45,6 +45,21 @@ pub fn run_repack(
             .build_global()
             .context("failed to configure rayon thread pool")?;
     }
+
+    let default_out_path = || {
+        unpacked_dir
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("super-repacked.img")
+    };
+    let out_path_buf;
+    let out_path: &Path = match out_opt {
+        Some(p) => p,
+        None => {
+            out_path_buf = default_out_path();
+            &out_path_buf
+        }
+    };
 
     let config_dir = unpacked_dir.join("config");
     let layout_path = config_dir.join("super_layout.json");
@@ -141,6 +156,33 @@ pub fn run_repack(
                 "repack.complete"
             );
             return Ok(());
+        }
+        if let Some(parent_dir) = unpacked_dir.parent()
+            && let Some(part_name) = unpacked_dir.file_name().and_then(|s| s.to_str())
+        {
+            let parent_config_dir = parent_dir.join("config");
+            let manifest_path = parent_config_dir.join(format!("{part_name}_manifest.json"));
+            if unpacked_dir.is_dir() && manifest_path.is_file() {
+                let part_out_buf;
+                let part_out: &Path = match out_opt {
+                    Some(p) => p,
+                    None => {
+                        part_out_buf = parent_dir.join(format!("{part_name}-repacked.img"));
+                        &part_out_buf
+                    }
+                };
+                return run_repack_partition_in_super(
+                    unpacked_dir,
+                    parent_dir,
+                    &parent_config_dir,
+                    part_name,
+                    &manifest_path,
+                    part_out,
+                    compress_override,
+                    sparse_override,
+                    total_t0,
+                );
+            }
         }
         bail!(
             "missing {}; only super-image unpacked directories are supported for repack",
@@ -1413,4 +1455,81 @@ fn apply_xattr_overrides(xattrs: &mut Vec<XattrEntry>, ov: &AttrOverride) {
             });
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_repack_partition_in_super(
+    part_dir: &Path,
+    parent_dir: &Path,
+    parent_config_dir: &Path,
+    part_name: &str,
+    manifest_path: &Path,
+    out_path: &Path,
+    compress_override: Option<&str>,
+    sparse_override: Option<bool>,
+    total_t0: Instant,
+) -> Result<()> {
+    if sparse_override == Some(true) {
+        bail!("--sparse is not supported when rebuilding single-partition EROFS images");
+    }
+
+    let baseline_path = parent_config_dir.join("baseline.json");
+    if compress_override.is_none() && baseline_path.is_file() {
+        let b: BaselineMetadata = serde_json::from_slice(&fs::read(&baseline_path)?)
+            .with_context(|| format!("failed to parse {}", baseline_path.display()))?;
+        if let Some(pb) = b.partitions.iter().find(|p| p.name == part_name)
+            && is_partition_unmodified(parent_config_dir, part_dir, pb)?
+        {
+            let part_img = parent_dir.join(format!("{part_name}.img"));
+            if part_img.is_file() && is_partition_image_unmodified(&part_img, pb)? {
+                copy_file_fast_verified(&part_img, out_path, pb.image_sha256.as_deref())?;
+                info!(
+                    partition = part_name,
+                    out = %out_path.display(),
+                    total_ms = total_t0.elapsed().as_millis(),
+                    "partition.repack.lossless_passthrough"
+                );
+                return Ok(());
+            }
+
+            let baseline_img_path = parent_dir.join(&b.baseline_image_relpath);
+            if baseline_img_path.is_file() {
+                let f = File::open(&baseline_img_path)?;
+                let src = ImageSource::open(&f)?;
+                let orig_lp = parse_lp_metadata(&src)?;
+                if let Some(orig_part) = orig_lp.partitions.iter().find(|p| p.name == part_name) {
+                    extract_partition_raw(&src, orig_part, out_path)?;
+                    info!(
+                        partition = part_name,
+                        out = %out_path.display(),
+                        total_ms = total_t0.elapsed().as_millis(),
+                        "partition.repack.lossless_passthrough"
+                    );
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let compress = compress_override.unwrap_or("lz4");
+    let manifests: Vec<FileManifestEntry> = serde_json::from_slice(
+        &fs::read(manifest_path)
+            .with_context(|| format!("failed to read {}", manifest_path.display()))?,
+    )
+    .with_context(|| format!("failed to parse {}", manifest_path.display()))?;
+    build_erofs_from_manifest(
+        part_name,
+        part_dir,
+        &manifests,
+        out_path,
+        compress,
+        rayon::current_num_threads(),
+    )?;
+    info!(
+        partition = part_name,
+        out = %out_path.display(),
+        total_ms = total_t0.elapsed().as_millis(),
+        "partition.repack.complete"
+    );
+    Ok(())
 }

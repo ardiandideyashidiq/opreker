@@ -141,11 +141,6 @@ fn main() -> Result<()> {
             keep_partitions,
             jobs,
         } => {
-            let out_path = out.unwrap_or_else(|| {
-                dir.parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("super-repacked.img")
-            });
             let sparse_override = if sparse {
                 Some(true)
             } else if no_sparse {
@@ -155,7 +150,7 @@ fn main() -> Result<()> {
             };
             repack::run_repack(
                 &dir,
-                &out_path,
+                out.as_deref(),
                 compress.as_deref(),
                 sparse_override,
                 keep_partitions,
