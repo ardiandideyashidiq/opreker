@@ -454,11 +454,11 @@ pub fn run_repack(
         .collect();
 
     let t_lp = Instant::now();
-    info!("super.lpmake.start");
-    run_lpmake(&lp_meta, &built_map, out_path, sparse)?;
+    info!("super.lp_build.start");
+    crate::lp::build_super_image(&lp_meta, &built_map, out_path, sparse)?;
     info!(
         elapsed_ms = t_lp.elapsed().as_millis(),
-        "super.lpmake.complete"
+        "super.lp_build.complete"
     );
 
     if !keep_partitions {
@@ -938,84 +938,6 @@ fn hex_val(b: u8) -> Result<u8> {
     }
 }
 
-fn run_lpmake(
-    lp_meta: &LpMetadata,
-    built_parts: &HashMap<&str, (&Path, u64)>,
-    out_path: &Path,
-    sparse: bool,
-) -> Result<()> {
-    let bdev = lp_meta
-        .block_devices
-        .first()
-        .ok_or_else(|| anyhow::anyhow!("super_layout.json has no block_devices"))?;
-
-    let mut cmd = Command::new("lpmake");
-    cmd.arg(format!("--device-size={}", bdev.size))
-        .arg(format!(
-            "--metadata-size={}",
-            lp_meta.geometry.metadata_max_size
-        ))
-        .arg(format!(
-            "--metadata-slots={}",
-            lp_meta.geometry.metadata_slot_count
-        ))
-        .arg(format!(
-            "--block-size={}",
-            lp_meta.geometry.logical_block_size
-        ))
-        .arg(format!("--alignment={}", bdev.alignment))
-        .arg(format!("--alignment-offset={}", bdev.alignment_offset))
-        .arg(format!("--super-name={}", bdev.partition_name));
-
-    if (lp_meta.flags & 1) != 0 {
-        cmd.arg("--virtual-ab");
-    }
-
-    for grp in &lp_meta.groups {
-        if grp.name == "default" {
-            continue;
-        }
-        cmd.arg(format!("--group={}:{}", grp.name, grp.maximum_size));
-    }
-
-    for part in &lp_meta.partitions {
-        let attrs = if (part.attributes & 1) != 0 {
-            "readonly"
-        } else {
-            "none"
-        };
-        let size = built_parts
-            .get(part.name.as_str())
-            .map(|(_, sz)| *sz)
-            .unwrap_or(0);
-        if part.group_name.is_empty() || part.group_name == "default" {
-            cmd.arg(format!("--partition={}:{attrs}:{size}", part.name));
-        } else {
-            cmd.arg(format!(
-                "--partition={}:{attrs}:{size}:{}",
-                part.name, part.group_name
-            ));
-        }
-
-        if let Some((img_path, _)) = built_parts.get(part.name.as_str()) {
-            cmd.arg(format!("--image={}={}", part.name, img_path.display()));
-        }
-    }
-
-    if sparse {
-        cmd.arg("--sparse");
-    }
-    cmd.arg("--output").arg(out_path);
-
-    let output = cmd.output().context("failed to run lpmake")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        bail!("lpmake failed:\n{stdout}\n{stderr}");
-    }
-    Ok(())
-}
-
 fn write_unsparsed(src: &ImageSource, out_path: &Path) -> Result<()> {
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
@@ -1187,7 +1109,7 @@ fn run_repack_overlay(
         .map(|(name, path, sz)| (name.as_str(), (path.as_path(), *sz)))
         .collect();
 
-    run_lpmake(&lp_meta, &built_map, out_path, sparse)?;
+    crate::lp::build_super_image(&lp_meta, &built_map, out_path, sparse)?;
     if !keep_partitions {
         let _ = fs::remove_dir_all(&part_tmp_dir);
     }
