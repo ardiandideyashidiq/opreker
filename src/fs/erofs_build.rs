@@ -346,8 +346,7 @@ fn try_compress_lz4_file(
             let nh_off = Z_EROFS_FULL_HEADER_SIZE + (pc.lcn_start + d) * 8;
             map[nh_off..nh_off + 2].copy_from_slice(&Z_EROFS_LCLUSTER_TYPE_NONHEAD.to_le_bytes());
             map[nh_off + 4..nh_off + 6].copy_from_slice(&(d as u16).to_le_bytes());
-            map[nh_off + 6..nh_off + 8]
-                .copy_from_slice(&((pc.lcn_count - d) as u16).to_le_bytes());
+            map[nh_off + 6..nh_off + 8].copy_from_slice(&((pc.lcn_count - d) as u16).to_le_bytes());
         }
     }
 

@@ -276,7 +276,13 @@ impl OprekerFs {
         Some(cur_nid)
     }
 
-    fn erofs_inode_to_attr(&self, ino: u64, part_idx: usize, rel: &str, inode: &ErofsInode) -> FileAttr {
+    fn erofs_inode_to_attr(
+        &self,
+        ino: u64,
+        part_idx: usize,
+        rel: &str,
+        inode: &ErofsInode,
+    ) -> FileAttr {
         let ftype = inode.mode & S_IFMT;
         let kind = match ftype {
             S_IFDIR => FileType::Directory,
@@ -355,8 +361,8 @@ impl OprekerFs {
                 gid = g;
             }
         }
-        let mtime = UNIX_EPOCH
-            + Duration::new(md.mtime().max(0) as u64, md.mtime_nsec().max(0) as u32);
+        let mtime =
+            UNIX_EPOCH + Duration::new(md.mtime().max(0) as u64, md.mtime_nsec().max(0) as u32);
         FileAttr {
             ino: INodeNo(ino),
             size: md.len(),
@@ -459,7 +465,12 @@ impl OprekerFs {
     }
 
     /// Ensures `(part_idx, rel)` exists in `delta/` (copy-up from EROFS if needed).
-    fn copy_up(&self, part_idx: usize, rel: &str, truncate_to_zero: bool) -> Result<PathBuf, Errno> {
+    fn copy_up(
+        &self,
+        part_idx: usize,
+        rel: &str,
+        truncate_to_zero: bool,
+    ) -> Result<PathBuf, Errno> {
         let part_delta = self.part_delta_root(part_idx);
         let delta_path = if rel.is_empty() {
             part_delta.clone()
@@ -480,9 +491,7 @@ impl OprekerFs {
         let BackingPart::Erofs { volume, .. } = &self.parts[part_idx] else {
             return Err(Errno::EROFS);
         };
-        let nid = self
-            .resolve_erofs_nid(part_idx, rel)
-            .ok_or(Errno::ENOENT)?;
+        let nid = self.resolve_erofs_nid(part_idx, rel).ok_or(Errno::ENOENT)?;
         let inode = volume.read_inode_by_nid(nid).map_err(|_| Errno::EIO)?;
 
         if let Some(parent) = delta_path.parent() {
@@ -526,7 +535,12 @@ impl OprekerFs {
         Ok(delta_path)
     }
 
-    fn copy_up_dir_recursive(&self, part_idx: usize, src_rel: &str, dst_rel: &str) -> Result<(), Errno> {
+    fn copy_up_dir_recursive(
+        &self,
+        part_idx: usize,
+        src_rel: &str,
+        dst_rel: &str,
+    ) -> Result<(), Errno> {
         let dst_path = self.ensure_delta_parent(part_idx, dst_rel)?;
         fs::create_dir_all(&dst_path).map_err(|_| Errno::EIO)?;
         // Mark destination opaque so any old backing entries at dst_rel don't leak through.
@@ -565,7 +579,9 @@ impl OprekerFs {
                     let BackingPart::Erofs { volume, .. } = &self.parts[part_idx] else {
                         return Err(Errno::EIO);
                     };
-                    let nid = self.resolve_erofs_nid(part_idx, &s_child).ok_or(Errno::ENOENT)?;
+                    let nid = self
+                        .resolve_erofs_nid(part_idx, &s_child)
+                        .ok_or(Errno::ENOENT)?;
                     let inode = volume.read_inode_by_nid(nid).map_err(|_| Errno::EIO)?;
                     if (inode.mode & S_IFMT) == S_IFLNK {
                         let bytes = volume.read_file_by_nid(nid).map_err(|_| Errno::EIO)?;
@@ -621,7 +637,9 @@ impl OprekerFs {
 
         if !opaque
             && !is_hidden_in_backing(&part_delta, rel)
-            && let BackingPart::Erofs { volume, dir_cache, .. } = &self.parts[part_idx]
+            && let BackingPart::Erofs {
+                volume, dir_cache, ..
+            } = &self.parts[part_idx]
             && let Some(nid) = self.resolve_erofs_nid(part_idx, rel)
             && let Ok(entries) = volume.read_dir_by_nid(nid)
         {
@@ -832,7 +850,8 @@ impl Filesystem for OprekerFs {
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
-        let Some(VNodeKey::PartEntry { part_idx, rel }) = self.inodes.read().unwrap().get_key(ino.0)
+        let Some(VNodeKey::PartEntry { part_idx, rel }) =
+            self.inodes.read().unwrap().get_key(ino.0)
         else {
             reply.error(Errno::EINVAL);
             return;
@@ -856,10 +875,17 @@ impl Filesystem for OprekerFs {
         }
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, _direct_io: bool, reply: ReplyOpen) {
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        flags: OpenFlags,
+        _direct_io: bool,
+        reply: ReplyOpen,
+    ) {
         let acc = flags.acc_mode();
-        let wants_write = acc != fuser::OpenAccMode::O_RDONLY
-            || flags.0 & (libc::O_TRUNC | libc::O_APPEND) != 0;
+        let wants_write =
+            acc != fuser::OpenAccMode::O_RDONLY || flags.0 & (libc::O_TRUNC | libc::O_APPEND) != 0;
 
         if wants_write && self.read_only {
             reply.error(Errno::EROFS);
@@ -1147,14 +1173,24 @@ impl Filesystem for OprekerFs {
             part_idx,
             rel: child_rel,
         };
-        let child_ino = self.inodes.write().unwrap().get_or_insert(child_key.clone());
+        let child_ino = self
+            .inodes
+            .write()
+            .unwrap()
+            .get_or_insert(child_key.clone());
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
         self.open_files
             .lock()
             .unwrap()
             .insert(fh, OpenHandle::DeltaFile(Arc::new(file)));
         match self.getattr_key(child_ino, &child_key) {
-            Ok(attr) => reply.created(&TTL, &attr, Generation(0), FileHandle(fh), fuser::FopenFlags::empty()),
+            Ok(attr) => reply.created(
+                &TTL,
+                &attr,
+                Generation(0),
+                FileHandle(fh),
+                fuser::FopenFlags::empty(),
+            ),
             Err(e) => reply.error(e),
         }
     }
@@ -1574,7 +1610,8 @@ impl Filesystem for OprekerFs {
             reply.error(Errno::ENODATA);
             return;
         };
-        let Some(VNodeKey::PartEntry { part_idx, rel }) = self.inodes.read().unwrap().get_key(ino.0)
+        let Some(VNodeKey::PartEntry { part_idx, rel }) =
+            self.inodes.read().unwrap().get_key(ino.0)
         else {
             reply.error(Errno::ENODATA);
             return;
@@ -1594,7 +1631,8 @@ impl Filesystem for OprekerFs {
     }
 
     fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
-        let Some(VNodeKey::PartEntry { part_idx, rel }) = self.inodes.read().unwrap().get_key(ino.0)
+        let Some(VNodeKey::PartEntry { part_idx, rel }) =
+            self.inodes.read().unwrap().get_key(ino.0)
         else {
             reply.size(0);
             return;
@@ -1632,7 +1670,8 @@ impl Filesystem for OprekerFs {
             reply.error(Errno::EINVAL);
             return;
         };
-        let Some(VNodeKey::PartEntry { part_idx, rel }) = self.inodes.read().unwrap().get_key(ino.0)
+        let Some(VNodeKey::PartEntry { part_idx, rel }) =
+            self.inodes.read().unwrap().get_key(ino.0)
         else {
             reply.error(Errno::EROFS);
             return;
@@ -1667,7 +1706,8 @@ impl Filesystem for OprekerFs {
             reply.error(Errno::EINVAL);
             return;
         };
-        let Some(VNodeKey::PartEntry { part_idx, rel }) = self.inodes.read().unwrap().get_key(ino.0)
+        let Some(VNodeKey::PartEntry { part_idx, rel }) =
+            self.inodes.read().unwrap().get_key(ino.0)
         else {
             reply.error(Errno::EROFS);
             return;
@@ -1759,7 +1799,10 @@ pub fn run_mount(
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
-                bail!("timed out waiting for FUSE mount at {}", abs_mount.display());
+                bail!(
+                    "timed out waiting for FUSE mount at {}",
+                    abs_mount.display()
+                );
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1786,7 +1829,8 @@ pub fn run_mount(
     save_mount_state(&state_dir, &state)?;
 
     let mut cfg = Config::default();
-    cfg.mount_options.push(MountOption::FSName("opreker".to_string()));
+    cfg.mount_options
+        .push(MountOption::FSName("opreker".to_string()));
     if read_only {
         cfg.mount_options.push(MountOption::RO);
     }
@@ -1852,7 +1896,14 @@ pub fn run_status(mountpoint: &Path) -> Result<()> {
     let summary = summarize_delta(&state_dir, &state.partitions)?;
     println!("Image:      {}", state.image_path.display());
     println!("Mountpoint: {}", state.mountpoint.display());
-    println!("Type:       {}", if state.is_super { "super.img" } else { "single EROFS" });
+    println!(
+        "Type:       {}",
+        if state.is_super {
+            "super.img"
+        } else {
+            "single EROFS"
+        }
+    );
     if summary.is_empty() {
         println!("Changes:    none (clean)");
     } else {

@@ -55,8 +55,8 @@ impl DeltaMetadata {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let bytes = fs::read(&path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
+        let bytes =
+            fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
         serde_json::from_slice(&bytes)
             .with_context(|| format!("failed to parse {}", path.display()))
     }
@@ -97,10 +97,7 @@ pub fn state_dir_for_mount(mountpoint: &Path) -> PathBuf {
             .join(mountpoint)
     };
     let clean = normalize_path(&abs);
-    let name = clean
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("mnt");
+    let name = clean.file_name().and_then(|s| s.to_str()).unwrap_or("mnt");
     let parent = clean.parent().unwrap_or_else(|| Path::new("."));
     parent.join(format!(".opreker_{name}"))
 }
@@ -121,10 +118,8 @@ fn normalize_path(path: &Path) -> PathBuf {
 
 pub fn load_mount_state(state_dir: &Path) -> Result<MountState> {
     let path = state_dir.join("state.json");
-    let bytes = fs::read(&path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    serde_json::from_slice(&bytes)
-        .with_context(|| format!("failed to parse {}", path.display()))
+    let bytes = fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("failed to parse {}", path.display()))
 }
 
 pub fn save_mount_state(state_dir: &Path, state: &MountState) -> Result<()> {
@@ -231,7 +226,10 @@ fn dir_has_any_entry(dir: &Path) -> Result<bool> {
 }
 
 /// Counts delta changes (added/modified files, whiteouts, attr overrides) for status reporting.
-pub fn summarize_delta(state_dir: &Path, partitions: &[String]) -> Result<Vec<(String, usize, usize)>> {
+pub fn summarize_delta(
+    state_dir: &Path,
+    partitions: &[String],
+) -> Result<Vec<(String, usize, usize)>> {
     let meta = DeltaMetadata::load(state_dir)?;
     let ddir = delta_dir(state_dir);
     let mut out = Vec::new();

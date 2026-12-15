@@ -60,13 +60,18 @@ pub fn run_unzip(
         .with_context(|| format!("failed to mmap {}", archive_path.display()))?;
 
     let data = &mmap[..];
-    let mut archive = ZipArchive::new(Cursor::new(data))
-        .with_context(|| format!("failed to parse ZIP central directory: {}", archive_path.display()))?;
+    let mut archive = ZipArchive::new(Cursor::new(data)).with_context(|| {
+        format!(
+            "failed to parse ZIP central directory: {}",
+            archive_path.display()
+        )
+    })?;
 
     fs::create_dir_all(&out_dir)
         .with_context(|| format!("failed to create output directory {}", out_dir.display()))?;
 
-    let (dirs_to_create, mut files, total_bytes) = plan_entries(&mut archive, &out_dir, data.len())?;
+    let (dirs_to_create, mut files, total_bytes) =
+        plan_entries(&mut archive, &out_dir, data.len())?;
     drop(archive);
 
     for dir in dirs_to_create {
@@ -104,7 +109,12 @@ pub fn run_unzip(
         let res = files
             .par_iter()
             .map_init(
-                || (None::<ZipArchive<Cursor<&[u8]>>>, vec![0u8; DECOMPRESS_BUF_BYTES]),
+                || {
+                    (
+                        None::<ZipArchive<Cursor<&[u8]>>>,
+                        vec![0u8; DECOMPRESS_BUF_BYTES],
+                    )
+                },
                 |(worker_archive, buf), entry| -> Result<()> {
                     let is_large = entry.size >= LARGE_ENTRY_LOG_BYTES;
                     let entry_t0 = Instant::now();
@@ -392,8 +402,12 @@ fn extract_symlink<'a>(
     worker_archive: &mut Option<ZipArchive<Cursor<&'a [u8]>>>,
 ) -> Result<()> {
     let target = if let Some((start, end)) = entry.stored_range {
-        String::from_utf8(archive_data[start..end].to_vec())
-            .with_context(|| format!("invalid UTF-8 symlink target for {}", entry.out_path.display()))?
+        String::from_utf8(archive_data[start..end].to_vec()).with_context(|| {
+            format!(
+                "invalid UTF-8 symlink target for {}",
+                entry.out_path.display()
+            )
+        })?
     } else {
         let archive = get_or_init_archive(archive_data, worker_archive)?;
         let mut zip_file = archive.by_index(entry.index)?;

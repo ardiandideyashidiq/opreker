@@ -282,9 +282,9 @@ impl<'a> ErofsVolume<'a> {
             let name_len = hdr[0] as usize;
             let name_index = hdr[1];
             let val_size = read_u16_le(&hdr, 2) as usize;
-            let payload = self
-                .reader
-                .read_slice(shared_off + 4, name_len + val_size, shared_scratch)?;
+            let payload =
+                self.reader
+                    .read_slice(shared_off + 4, name_len + val_size, shared_scratch)?;
             if let Some(entry) = self.build_xattr_entry(
                 name_index,
                 &payload[..name_len],
@@ -379,7 +379,8 @@ impl<'a> ErofsVolume<'a> {
                     self.reader.read_at(off, &mut out[..nblocks * blk_sz])?;
                 }
                 if tail > 0 {
-                    let inline_off = inode.iloc + inode.inode_isize as u64 + inode.xattr_isize as u64;
+                    let inline_off =
+                        inode.iloc + inode.inode_isize as u64 + inode.xattr_isize as u64;
                     self.reader
                         .read_at(inline_off, &mut out[nblocks * blk_sz..])?;
                 }
@@ -437,7 +438,8 @@ impl<'a> ErofsVolume<'a> {
                     rem -= take;
                 }
                 if tail > 0 {
-                    let inline_off = inode.iloc + inode.inode_isize as u64 + inode.xattr_isize as u64;
+                    let inline_off =
+                        inode.iloc + inode.inode_isize as u64 + inode.xattr_isize as u64;
                     let slice = self.reader.read_slice(inline_off, tail, &mut bufs.data)?;
                     file.write_all(&slice)?;
                 }
@@ -451,9 +453,11 @@ impl<'a> ErofsVolume<'a> {
                 let entry_size = if is_indexes { 8 } else { 4 };
                 let num_chunks = size.div_ceil(chunk_size);
                 let table_off = inode.iloc + inode.inode_isize as u64 + inode.xattr_isize as u64;
-                let table = self
-                    .reader
-                    .read_slice(table_off, num_chunks * entry_size, &mut bufs.scratch)?;
+                let table = self.reader.read_slice(
+                    table_off,
+                    num_chunks * entry_size,
+                    &mut bufs.scratch,
+                )?;
 
                 let mut bw = BufWriter::with_capacity(256 * 1024, file);
                 for i in 0..num_chunks {
@@ -577,7 +581,9 @@ impl<'a> ErofsVolume<'a> {
             } else {
                 out_len
             };
-            let decomp_len = logical_end.saturating_sub(logical_start).min(out_len - logical_start);
+            let decomp_len = logical_end
+                .saturating_sub(logical_start)
+                .min(out_len - logical_start);
 
             if decomp_len > 0 {
                 let phys_off = lc.blkaddr as u64 * blk_sz as u64;
@@ -614,7 +620,9 @@ impl<'a> ErofsVolume<'a> {
                         }
                         let s_phys_off = slc.blkaddr as u64 * blk_sz as u64;
                         let s_phys_len = (s_blks * blk_sz) as u64;
-                        if s_phys_off == batch_end && (batch_end + s_phys_len - phys_off) <= READ_BATCH_MAX as u64 {
+                        if s_phys_off == batch_end
+                            && (batch_end + s_phys_len - phys_off) <= READ_BATCH_MAX as u64
+                        {
                             batch_end += s_phys_len;
                             scan = s_next;
                         } else {
@@ -628,13 +636,14 @@ impl<'a> ErofsVolume<'a> {
                     }
                     // SAFETY: `read_at` initializes all `batch_len` bytes before any read.
                     unsafe { comp_scratch.set_len(batch_len) };
-                    self.reader.read_at(phys_off, &mut comp_scratch[..batch_len])?;
+                    self.reader
+                        .read_at(phys_off, &mut comp_scratch[..batch_len])?;
                     buf_phys_start = phys_off;
                     buf_phys_end = batch_end;
                 }
 
-                let raw_slice =
-                    &comp_scratch[(phys_off - buf_phys_start) as usize..(phys_end - buf_phys_start) as usize];
+                let raw_slice = &comp_scratch
+                    [(phys_off - buf_phys_start) as usize..(phys_end - buf_phys_start) as usize];
 
                 if lc.ltype == Z_EROFS_LCLUSTER_TYPE_PLAIN {
                     write_buf.extend_from_slice(&raw_slice[..decomp_len]);
@@ -650,16 +659,16 @@ impl<'a> ErofsVolume<'a> {
                             inode.nid
                         );
                     }
-                    let src = if (self.sb.feature_incompat & EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) != 0
-                    {
-                        let first_nz = raw_slice
-                            .iter()
-                            .position(|&b| b != 0)
-                            .unwrap_or(raw_slice.len());
-                        &raw_slice[first_nz..]
-                    } else {
-                        raw_slice
-                    };
+                    let src =
+                        if (self.sb.feature_incompat & EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) != 0 {
+                            let first_nz = raw_slice
+                                .iter()
+                                .position(|&b| b != 0)
+                                .unwrap_or(raw_slice.len());
+                            &raw_slice[first_nz..]
+                        } else {
+                            raw_slice
+                        };
                     let min_slack = decomp_len.max(65536);
                     let old_len = write_buf.len();
                     write_buf.reserve(min_slack);
@@ -805,15 +814,19 @@ impl<'a> ErofsVolume<'a> {
             } else {
                 out.len()
             };
-            let decomp_len = logical_end.saturating_sub(logical_start).min(out.len() - logical_start);
+            let decomp_len = logical_end
+                .saturating_sub(logical_start)
+                .min(out.len() - logical_start);
 
             if decomp_len > 0 {
                 let phys_off = lc.blkaddr as u64 * blk_sz as u64;
                 let phys_len = compressed_blks * blk_sz;
 
                 if lc.ltype == Z_EROFS_LCLUSTER_TYPE_PLAIN {
-                    self.reader
-                        .read_at(phys_off, &mut out[logical_start..logical_start + decomp_len])?;
+                    self.reader.read_at(
+                        phys_off,
+                        &mut out[logical_start..logical_start + decomp_len],
+                    )?;
                 } else {
                     let algo = if lc.ltype == Z_EROFS_LCLUSTER_TYPE_HEAD2 {
                         (algo_byte >> 4) & 0x0F
@@ -828,16 +841,16 @@ impl<'a> ErofsVolume<'a> {
                     }
                     comp_scratch.resize(phys_len, 0);
                     self.reader.read_at(phys_off, comp_scratch)?;
-                    let src = if (self.sb.feature_incompat & EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) != 0
-                    {
-                        let first_nz = comp_scratch
-                            .iter()
-                            .position(|&b| b != 0)
-                            .unwrap_or(comp_scratch.len());
-                        &comp_scratch[first_nz..]
-                    } else {
-                        comp_scratch.as_slice()
-                    };
+                    let src =
+                        if (self.sb.feature_incompat & EROFS_FEATURE_INCOMPAT_LZ4_0PADDING) != 0 {
+                            let first_nz = comp_scratch
+                                .iter()
+                                .position(|&b| b != 0)
+                                .unwrap_or(comp_scratch.len());
+                            &comp_scratch[first_nz..]
+                        } else {
+                            comp_scratch.as_slice()
+                        };
                     let dst_buf = if decomp_len <= decomp_scratch.len() {
                         &mut *decomp_scratch
                     } else {
@@ -906,8 +919,8 @@ impl<'a> ErofsVolume<'a> {
             && (self.sb.feature_incompat & EROFS_FEATURE_INCOMPAT_BIG_PCLUSTER) == 0
             || (advise & Z_EROFS_ADVISE_COMPACTED_2B) != 0;
 
-        let big_pcluster = (advise & (Z_EROFS_ADVISE_BIG_PCLUSTER_1 | Z_EROFS_ADVISE_BIG_PCLUSTER_2))
-            != 0;
+        let big_pcluster =
+            (advise & (Z_EROFS_ADVISE_BIG_PCLUSTER_1 | Z_EROFS_ADVISE_BIG_PCLUSTER_2)) != 0;
 
         let compacted_4b_initial = (((32 - (ebase % 32)) / 4) & 7) as usize;
         let compacted_4b_initial = compacted_4b_initial.min(totalidx);
@@ -962,11 +975,8 @@ impl<'a> ErofsVolume<'a> {
                     }
                     _ => {
                         let clusterofs = lo & 0xFFF;
-                        blkaddr = blkaddr.wrapping_add(if prev_cblkcnt > 0 {
-                            prev_cblkcnt
-                        } else {
-                            1
-                        });
+                        blkaddr =
+                            blkaddr.wrapping_add(if prev_cblkcnt > 0 { prev_cblkcnt } else { 1 });
                         prev_cblkcnt = 0;
                         out.push(DecodedLcluster {
                             ltype,
@@ -1023,7 +1033,10 @@ impl<'a> ErofsVolume<'a> {
                     continue;
                 }
                 let raw_name = &blk[nameoff..next_off];
-                let nul = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
+                let nul = raw_name
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(raw_name.len());
                 let name = std::str::from_utf8(&raw_name[..nul])
                     .unwrap_or_default()
                     .to_string();
@@ -1161,100 +1174,100 @@ impl<'a> ErofsVolume<'a> {
         let non_hardlink_manifests: Vec<Result<FileManifestEntry>> = work_order
             .par_iter()
             .with_max_len(1)
-            .map_init(
-                ExtractScratch::new,
-                |bufs, &(_, idx)| {
-                    let entry = &discovered[idx];
-                    let full_path = if entry.rel_path.is_empty() {
-                        out_dir.to_path_buf()
-                    } else {
-                        out_dir.join(&entry.rel_path)
-                    };
-                    let ftype = entry.inode.mode & S_IFMT;
-                    let mut symlink_target = None;
-                    let mut rdev = None;
+            .map_init(ExtractScratch::new, |bufs, &(_, idx)| {
+                let entry = &discovered[idx];
+                let full_path = if entry.rel_path.is_empty() {
+                    out_dir.to_path_buf()
+                } else {
+                    out_dir.join(&entry.rel_path)
+                };
+                let ftype = entry.inode.mode & S_IFMT;
+                let mut symlink_target = None;
+                let mut rdev = None;
 
-                    match ftype {
-                        S_IFDIR => {
-                            // Already created; permissions/mtime applied after files.
-                        }
-                        S_IFREG => {
-                            let mode = (entry.inode.mode & 0o7777) as u32;
-                            let mut file = match OpenOptions::new()
-                                .write(true)
-                                .create(true)
-                                .truncate(true)
-                                .mode(mode)
-                                .open(&full_path)
-                            {
-                                Ok(f) => f,
-                                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                                    let _ = fs::remove_file(&full_path);
-                                    OpenOptions::new()
-                                        .write(true)
-                                        .create(true)
-                                        .truncate(true)
-                                        .mode(mode)
-                                        .open(&full_path)?
-                                }
-                                Err(e) => return Err(e.into()),
-                            };
-                            self.extract_regular_file(&entry.inode, &mut file, bufs)?;
-                            let _ = file.set_times(
-                                fs::FileTimes::new()
-                                    .set_modified(to_system_time(
-                                        entry.inode.mtime,
-                                        entry.inode.mtime_nsec,
-                                    )),
-                            );
-                            apply_fd_metadata(&file, &entry.inode, &entry.xattrs, do_chown, do_xattrs);
-                        }
-                        S_IFLNK => {
-                            self.read_inode_data(
-                                &entry.inode,
-                                &mut bufs.data,
-                                &mut bufs.scratch,
-                                &mut bufs.comp,
-                                &mut bufs.decomp,
-                            )?;
-                            let target = String::from_utf8_lossy(&bufs.data).into_owned();
-                            let _ = fs::remove_file(&full_path);
-                            std::os::unix::fs::symlink(&target, &full_path)?;
-                            symlink_target = Some(target);
-                            apply_symlink_metadata(&full_path, &entry.inode, &entry.xattrs, do_chown, do_xattrs);
-                        }
-                        S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK => {
-                            rdev = Some(entry.inode.u_raw);
-                            // FIFOs and sockets can be materialized unprivileged; device nodes
-                            // require root, in which case mknod fails harmlessly and the
-                            // manifest still records the node for later rebuilds.
-                            create_special_node(&full_path, entry.inode.mode, entry.inode.u_raw);
-                            if full_path.symlink_metadata().is_ok() {
-                                apply_unix_metadata(
-                                    &full_path,
-                                    &entry.inode,
-                                    &entry.xattrs,
-                                    do_chown,
-                                    do_xattrs,
-                                );
-                            }
-                        }
-                        _ => {}
+                match ftype {
+                    S_IFDIR => {
+                        // Already created; permissions/mtime applied after files.
                     }
-
-                    let done = progress.fetch_add(1, Ordering::Relaxed) + 1;
-                    if done.is_multiple_of(progress_step) && done < total_files {
-                        info!(
-                            partition = part_name,
-                            done,
-                            total = total_files,
-                            "partition.extract.progress"
+                    S_IFREG => {
+                        let mode = (entry.inode.mode & 0o7777) as u32;
+                        let mut file = match OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .mode(mode)
+                            .open(&full_path)
+                        {
+                            Ok(f) => f,
+                            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                                let _ = fs::remove_file(&full_path);
+                                OpenOptions::new()
+                                    .write(true)
+                                    .create(true)
+                                    .truncate(true)
+                                    .mode(mode)
+                                    .open(&full_path)?
+                            }
+                            Err(e) => return Err(e.into()),
+                        };
+                        self.extract_regular_file(&entry.inode, &mut file, bufs)?;
+                        let _ = file.set_times(fs::FileTimes::new().set_modified(to_system_time(
+                            entry.inode.mtime,
+                            entry.inode.mtime_nsec,
+                        )));
+                        apply_fd_metadata(&file, &entry.inode, &entry.xattrs, do_chown, do_xattrs);
+                    }
+                    S_IFLNK => {
+                        self.read_inode_data(
+                            &entry.inode,
+                            &mut bufs.data,
+                            &mut bufs.scratch,
+                            &mut bufs.comp,
+                            &mut bufs.decomp,
+                        )?;
+                        let target = String::from_utf8_lossy(&bufs.data).into_owned();
+                        let _ = fs::remove_file(&full_path);
+                        std::os::unix::fs::symlink(&target, &full_path)?;
+                        symlink_target = Some(target);
+                        apply_symlink_metadata(
+                            &full_path,
+                            &entry.inode,
+                            &entry.xattrs,
+                            do_chown,
+                            do_xattrs,
                         );
                     }
+                    S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK => {
+                        rdev = Some(entry.inode.u_raw);
+                        // FIFOs and sockets can be materialized unprivileged; device nodes
+                        // require root, in which case mknod fails harmlessly and the
+                        // manifest still records the node for later rebuilds.
+                        create_special_node(&full_path, entry.inode.mode, entry.inode.u_raw);
+                        if full_path.symlink_metadata().is_ok() {
+                            apply_unix_metadata(
+                                &full_path,
+                                &entry.inode,
+                                &entry.xattrs,
+                                do_chown,
+                                do_xattrs,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
 
-                    Ok(build_manifest_entry(entry, symlink_target, rdev))
-                },
-            )
+                let done = progress.fetch_add(1, Ordering::Relaxed) + 1;
+                if done.is_multiple_of(progress_step) && done < total_files {
+                    info!(
+                        partition = part_name,
+                        done,
+                        total = total_files,
+                        "partition.extract.progress"
+                    );
+                }
+
+                Ok(build_manifest_entry(entry, symlink_target, rdev))
+            })
             .collect();
 
         let mut manifests = Vec::with_capacity(discovered.len());
@@ -1310,12 +1323,25 @@ impl<'a> ErofsVolume<'a> {
         let mut out = Vec::new();
         let mut comp_scratch = Vec::with_capacity(8192);
         let mut decomp_scratch = vec![0u8; 65536];
-        self.read_inode_data(&inode, &mut out, &mut scratch, &mut comp_scratch, &mut decomp_scratch)?;
+        self.read_inode_data(
+            &inode,
+            &mut out,
+            &mut scratch,
+            &mut comp_scratch,
+            &mut decomp_scratch,
+        )?;
         Ok(out)
     }
 
     /// Reads the full uncompressed contents of a regular file or symlink by NID into reusable buffers.
-    pub fn read_file_by_nid_into(&self, nid: u64, out: &mut Vec<u8>, scratch: &mut Vec<u8>, comp_scratch: &mut Vec<u8>, decomp_scratch: &mut Vec<u8>) -> Result<()> {
+    pub fn read_file_by_nid_into(
+        &self,
+        nid: u64,
+        out: &mut Vec<u8>,
+        scratch: &mut Vec<u8>,
+        comp_scratch: &mut Vec<u8>,
+        decomp_scratch: &mut Vec<u8>,
+    ) -> Result<()> {
         if decomp_scratch.len() < 65536 {
             decomp_scratch.resize(65536, 0);
         }
@@ -1482,11 +1508,7 @@ fn decode_4b_section(
                 }
                 _ => {
                     let clusterofs = lo & 0xFFF;
-                    blkaddr = blkaddr.wrapping_add(if prev_cblkcnt > 0 {
-                        prev_cblkcnt
-                    } else {
-                        1
-                    });
+                    blkaddr = blkaddr.wrapping_add(if prev_cblkcnt > 0 { prev_cblkcnt } else { 1 });
                     prev_cblkcnt = 0;
                     out.push(DecodedLcluster {
                         ltype,
@@ -1542,10 +1564,7 @@ fn build_manifest_entry(
     let mut capabilities_hex = None;
     for x in &entry.xattrs {
         if x.name == "security.selinux" {
-            let trimmed = x
-                .raw_value
-                .strip_suffix(&[0])
-                .unwrap_or(&x.raw_value);
+            let trimmed = x.raw_value.strip_suffix(&[0]).unwrap_or(&x.raw_value);
             selinux_context = Some(String::from_utf8_lossy(trimmed).into_owned());
         } else if x.name == "security.capability" {
             capabilities_hex = Some(x.value_hex.clone());
@@ -1606,7 +1625,10 @@ fn apply_unix_metadata(
     do_chown: bool,
     do_xattrs: bool,
 ) {
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode((inode.mode & 0o7777) as u32));
+    let _ = fs::set_permissions(
+        path,
+        fs::Permissions::from_mode((inode.mode & 0o7777) as u32),
+    );
     if do_chown || do_xattrs {
         let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
             return;
@@ -1745,18 +1767,20 @@ mod tests {
         img[1024 + 12] = 12; // blkszbits = 12 (4096)
         img[1024 + 14..1024 + 16].copy_from_slice(&0u16.to_le_bytes()); // root_nid = 0
         img[1024 + 40..1024 + 44].copy_from_slice(&1u32.to_le_bytes());
-        img[1024 + 80..1024 + 84].copy_from_slice(&EROFS_FEATURE_INCOMPAT_LZ4_0PADDING.to_le_bytes()); // meta_blkaddr = 1
+        img[1024 + 80..1024 + 84]
+            .copy_from_slice(&EROFS_FEATURE_INCOMPAT_LZ4_0PADDING.to_le_bytes()); // meta_blkaddr = 1
 
         // Helper to write v0 32-byte inode
-        let write_inode_v0 = |buf: &mut [u8], nid: usize, datalayout: u16, mode: u16, size: u32, u_raw: u32| {
-            let off = 4096 + nid * 32;
-            let format = datalayout << 1; // version = 0
-            buf[off..off + 2].copy_from_slice(&format.to_le_bytes());
-            buf[off + 4..off + 6].copy_from_slice(&mode.to_le_bytes());
-            buf[off + 6..off + 8].copy_from_slice(&1u16.to_le_bytes()); // nlink
-            buf[off + 8..off + 12].copy_from_slice(&size.to_le_bytes());
-            buf[off + 16..off + 20].copy_from_slice(&u_raw.to_le_bytes());
-        };
+        let write_inode_v0 =
+            |buf: &mut [u8], nid: usize, datalayout: u16, mode: u16, size: u32, u_raw: u32| {
+                let off = 4096 + nid * 32;
+                let format = datalayout << 1; // version = 0
+                buf[off..off + 2].copy_from_slice(&format.to_le_bytes());
+                buf[off + 4..off + 6].copy_from_slice(&mode.to_le_bytes());
+                buf[off + 6..off + 8].copy_from_slice(&1u16.to_le_bytes()); // nlink
+                buf[off + 8..off + 12].copy_from_slice(&size.to_le_bytes());
+                buf[off + 16..off + 20].copy_from_slice(&u_raw.to_le_bytes());
+            };
 
         // nid 0: root dir, 2 dirents * 12 = 24 + names ("hello.txt" 9 + "link.txt" 8) = 41 bytes
         write_inode_v0(&mut img, 0, EROFS_INODE_FLAT_PLAIN, S_IFDIR | 0o755, 41, 2);
@@ -1779,7 +1803,8 @@ mod tests {
         img[d0 + 24..d0 + 33].copy_from_slice(b"hello.txt");
         img[d0 + 33..d0 + 41].copy_from_slice(b"link.txt");
 
-        let tmp_dir = std::env::temp_dir().join(format!("opreker_erofs_test_{}", std::process::id()));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("opreker_erofs_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let img_path = tmp_dir.join("test.img");
@@ -1796,9 +1821,15 @@ mod tests {
         let manifests = vol.extract_all("test", &out_dir, false).unwrap();
 
         assert_eq!(manifests.len(), 3);
-        assert_eq!(std::fs::read_to_string(out_dir.join("hello.txt")).unwrap(), "hello");
         assert_eq!(
-            std::fs::read_link(out_dir.join("link.txt")).unwrap().to_str().unwrap(),
+            std::fs::read_to_string(out_dir.join("hello.txt")).unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            std::fs::read_link(out_dir.join("link.txt"))
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "hello.txt"
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1825,9 +1856,17 @@ mod tests {
         img[1024 + 12] = 12; // 4096
         img[1024 + 14..1024 + 16].copy_from_slice(&0u16.to_le_bytes());
         img[1024 + 40..1024 + 44].copy_from_slice(&1u32.to_le_bytes());
-        img[1024 + 80..1024 + 84].copy_from_slice(&EROFS_FEATURE_INCOMPAT_LZ4_0PADDING.to_le_bytes());
+        img[1024 + 80..1024 + 84]
+            .copy_from_slice(&EROFS_FEATURE_INCOMPAT_LZ4_0PADDING.to_le_bytes());
 
-        let write_inode_v0 = |buf: &mut [u8], nid: usize, datalayout: u16, xattr_icount: u16, mode: u16, nlink: u16, size: u32, u_raw: u32| {
+        let write_inode_v0 = |buf: &mut [u8],
+                              nid: usize,
+                              datalayout: u16,
+                              xattr_icount: u16,
+                              mode: u16,
+                              nlink: u16,
+                              size: u32,
+                              u_raw: u32| {
             let off = 4096 + nid * 32;
             let format = datalayout << 1;
             buf[off..off + 2].copy_from_slice(&format.to_le_bytes());
@@ -1839,17 +1878,44 @@ mod tests {
         };
 
         // nid 0: root dir (4 dirents * 12 = 48 + names 9+8+4+4 = 25 -> 73 bytes)
-        write_inode_v0(&mut img, 0, EROFS_INODE_FLAT_PLAIN, 0, S_IFDIR | 0o755, 2, 73, 2);
+        write_inode_v0(
+            &mut img,
+            0,
+            EROFS_INODE_FLAT_PLAIN,
+            0,
+            S_IFDIR | 0o755,
+            2,
+            73,
+            2,
+        );
 
         // nid 1: chunk.bin (5000 bytes, chunk_format=0 => 4096B chunks, 4B blkaddrs [3, u32::MAX])
-        write_inode_v0(&mut img, 1, EROFS_INODE_CHUNK_BASED, 0, S_IFREG | 0o644, 1, 5000, 0);
+        write_inode_v0(
+            &mut img,
+            1,
+            EROFS_INODE_CHUNK_BASED,
+            0,
+            S_IFREG | 0o644,
+            1,
+            5000,
+            0,
+        );
         let chunk_tbl = 4096 + 32 + 32;
         img[chunk_tbl..chunk_tbl + 4].copy_from_slice(&3u32.to_le_bytes());
         img[chunk_tbl + 4..chunk_tbl + 8].copy_from_slice(&u32::MAX.to_le_bytes());
 
         // nid 3: comp.bin at nid 3 (off 4192, 32B) + xattr_icount=4 (xattr_isize = 12 + 3*4 = 24B -> 4224..4248)
         // hdr_off = (4248+7)&!7 = 4248, map_header 8B (4248..4256), 3 full lclusters * 8B = 24B (4256..4280) -> ends at 4280 (nid 6 is 4288, safe!)
-        write_inode_v0(&mut img, 3, EROFS_INODE_COMPRESSED_FULL, 4, S_IFREG | 0o644, 1, 8200, 0);
+        write_inode_v0(
+            &mut img,
+            3,
+            EROFS_INODE_COMPRESSED_FULL,
+            4,
+            S_IFREG | 0o644,
+            1,
+            8200,
+            0,
+        );
         let xoff = 4224;
         // xattr entry at xoff+12 = 4236: name_len=4, name_index=1 (user.), val_size=2
         img[xoff + 12] = 4;
@@ -1873,7 +1939,16 @@ mod tests {
         img[lc2 + 4..lc2 + 8].copy_from_slice(&5u32.to_le_bytes());
 
         // nid 6 (off 4288): hardlink target (FLAT_INLINE, nlink=2, size=4 "ABCD")
-        write_inode_v0(&mut img, 6, EROFS_INODE_FLAT_INLINE, 0, S_IFREG | 0o644, 2, 4, 0);
+        write_inode_v0(
+            &mut img,
+            6,
+            EROFS_INODE_FLAT_INLINE,
+            0,
+            S_IFREG | 0o644,
+            2,
+            4,
+            0,
+        );
         img[4096 + 6 * 32 + 32..4096 + 6 * 32 + 36].copy_from_slice(b"ABCD");
 
         // Block 2 (8192): 4 dirents (48 bytes) + names
@@ -1903,7 +1978,8 @@ mod tests {
         let comp_z = lz4_flex::block::compress(b"ZZZZZZZZ");
         img[24576 - comp_z.len()..24576].copy_from_slice(&comp_z);
 
-        let tmp_dir = std::env::temp_dir().join(format!("opreker_erofs_adv_{}", std::process::id()));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("opreker_erofs_adv_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let img_path = tmp_dir.join("adv.img");
