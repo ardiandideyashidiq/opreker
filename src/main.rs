@@ -22,6 +22,7 @@ mod overlay;
 mod ozip;
 mod pac;
 mod payload;
+mod port;
 mod ramdisk;
 mod repack;
 mod rockchip;
@@ -320,6 +321,36 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_compress: bool,
     },
+    /// Port boot.img kernel/fstab and/or unpacked system firmware/props from Base ROM to Port ROM
+    PortRom {
+        /// Base ROM boot.img (when porting boot)
+        #[arg(long)]
+        base_boot: Option<PathBuf>,
+        /// Port ROM boot.img (when porting boot)
+        #[arg(long)]
+        port_boot: Option<PathBuf>,
+        /// Output patched port boot.img path
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Copy ramdisk fstab files from base boot to port boot
+        #[arg(long, default_value_t = false)]
+        replace_fstab: bool,
+        /// Enable insecure/debuggable ADB props in ramdisk default.prop
+        #[arg(long, default_value_t = false)]
+        enable_adb: bool,
+        /// Base unpacked system directory (when porting system files/props)
+        #[arg(long)]
+        base_dir: Option<PathBuf>,
+        /// Port unpacked system directory (when porting system files/props)
+        #[arg(long)]
+        port_dir: Option<PathBuf>,
+        /// Comma-separated relative paths to copy from base_dir to port_dir
+        #[arg(long)]
+        copy: Option<String>,
+        /// Skip syncing density/model/timezone/locale in build.prop
+        #[arg(long, default_value_t = false)]
+        no_props: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -490,6 +521,38 @@ fn main() -> Result<()> {
         } => {
             let out_path = out.unwrap_or_else(|| dir.join("payload.bin"));
             payload::run_pack_payload(&dir, &out_path, !no_compress)
+        }
+        Commands::PortRom {
+            base_boot,
+            port_boot,
+            out,
+            replace_fstab,
+            enable_adb,
+            base_dir,
+            port_dir,
+            copy,
+            no_props,
+        } => {
+            if let (Some(bb), Some(pb)) = (base_boot.as_deref(), port_boot.as_deref()) {
+                let out_boot = out.unwrap_or_else(|| {
+                    pb.parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join("boot_ported.img")
+                });
+                port::port_boot_image(bb, pb, &out_boot, replace_fstab, enable_adb)?;
+            }
+            if let (Some(bd), Some(pd)) = (base_dir.as_deref(), port_dir.as_deref()) {
+                let extra: Vec<String> = copy
+                    .map(|c| {
+                        c.split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                port::port_system_dir(bd, pd, &extra, !no_props)?;
+            }
+            Ok(())
         }
     }
 }
