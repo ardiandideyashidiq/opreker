@@ -191,11 +191,15 @@ pub fn run_merge_super(
     );
 
     let mut total_bytes = 0u64;
+    let pb = crate::util::progress::new_bar(segments.len() as u64, "merge-super");
     for (name, path) in &segments {
+        pb.set_message(name.clone());
         let written = stream_image_source(path, &mut writer)?;
         total_bytes += written;
+        pb.inc(1);
         info!(segment = %name, bytes = written, "merge_super.segment");
     }
+    pb.finish_and_clear();
     writer.flush()?;
     drop(writer);
     fs::rename(&tmp_out, &out_path)?;
