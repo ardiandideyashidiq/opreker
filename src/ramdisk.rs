@@ -435,7 +435,9 @@ pub fn extract_cpio(data: &[u8], out_dir: &Path) -> Result<(CpioManifest, Ramdis
 pub fn cpio_dir_fingerprint(dir: &Path, manifest: &CpioManifest) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&serde_json::to_vec(&manifest.entries)?);
+    let mut seen = HashSet::with_capacity(manifest.entries.len());
     for entry in &manifest.entries {
+        seen.insert(entry.path.clone());
         let dest = dir.join(&entry.path);
         let meta = match fs::symlink_metadata(&dest) {
             Ok(m) => m,
@@ -457,7 +459,46 @@ pub fn cpio_dir_fingerprint(dir: &Path, manifest: &CpioManifest) -> Result<Strin
             hasher.update(b"dir");
         }
     }
+    if dir.is_dir() {
+        hash_extra_cpio_entries(dir, dir, &seen, &mut hasher)?;
+    }
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn hash_extra_cpio_entries(
+    root: &Path,
+    dir: &Path,
+    seen: &HashSet<String>,
+    hasher: &mut blake3::Hasher,
+) -> Result<()> {
+    let mut children: Vec<_> = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    children.sort_by_key(|e| e.file_name());
+    for child in children {
+        let path = child.path();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let meta = fs::symlink_metadata(&path)?;
+        if !seen.contains(&rel) {
+            hasher.update(b"extra");
+            hasher.update(rel.as_bytes());
+            if meta.file_type().is_symlink() {
+                hasher.update(b"link");
+                hasher.update(fs::read_link(&path)?.as_os_str().as_encoded_bytes());
+            } else if meta.is_file() {
+                hasher.update(b"file");
+                hasher.update(&fs::read(&path)?);
+            } else if meta.is_dir() {
+                hasher.update(b"dir");
+            }
+        }
+        if meta.is_dir() {
+            hash_extra_cpio_entries(root, &path, seen, hasher)?;
+        }
+    }
+    Ok(())
 }
 
 fn write_hex8(out: &mut Vec<u8>, value: u32) {

@@ -86,9 +86,12 @@ enum Commands {
         /// Skip SHA-256 verification of extracted payload partitions
         #[arg(long, default_value_t = false)]
         no_verify: bool,
-        /// Recursively extract nested content (e.g. boot ramdisk cpio)
-        #[arg(long, default_value_t = false)]
+        /// Recursively extract nested content (e.g. boot ramdisk cpio; enabled by default)
+        #[arg(long, conflicts_with = "no_deep", hide = true)]
         deep: bool,
+        /// Skip recursive extraction of nested content (e.g. keep boot ramdisk raw)
+        #[arg(long, conflicts_with = "deep")]
+        no_deep: bool,
     },
     /// Repack an unpacked directory back into a lossless super.img
     Repack {
@@ -175,7 +178,8 @@ fn main() -> Result<()> {
             jobs,
             partitions,
             no_verify,
-            deep,
+            deep: _,
+            no_deep,
         } => run_unpack(
             &image,
             out.as_deref(),
@@ -183,7 +187,7 @@ fn main() -> Result<()> {
             jobs,
             partitions.as_deref(),
             !no_verify,
-            deep,
+            !no_deep,
         ),
         Commands::Repack {
             dir,
