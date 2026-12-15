@@ -15,14 +15,15 @@ use crate::baseline::{
 use crate::erofs::{ErofsVolume, FileManifestEntry};
 use crate::lp::{LpMetadata, PartitionReader, extract_partition_raw_with_hash, parse_lp_metadata};
 use crate::sparse::ImageSource;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -205,6 +206,7 @@ fn run_unpack(
 
     let out_dir = match out_opt {
         Some(p) => p.to_path_buf(),
+        None if image_path.is_dir() => image_path.to_path_buf(),
         None => {
             let stem = image_path
                 .file_stem()
@@ -224,6 +226,16 @@ fn run_unpack(
     );
     let config_dir = out_dir.join("config");
     fs::create_dir_all(&config_dir)?;
+
+    if image_path.is_dir() {
+        unpack_super_dir(image_path, &out_dir, &config_dir, apply_xattrs)?;
+        info!(
+            out = %out_dir.display(),
+            total_ms = total_t0.elapsed().as_millis(),
+            "unpack.complete"
+        );
+        return Ok(());
+    }
 
     let file = File::open(image_path)
         .with_context(|| format!("failed to open {}", image_path.display()))?;
@@ -336,6 +348,111 @@ fn unpack_super(
         elapsed_ms = t_base.elapsed().as_millis(),
         "baseline.recorded"
     );
+    Ok(())
+}
+
+fn unpack_super_dir(
+    super_dir: &Path,
+    out_dir: &Path,
+    out_config_dir: &Path,
+    apply_xattrs: bool,
+) -> Result<()> {
+    let src_config_dir = super_dir.join("config");
+    let src_layout_path = src_config_dir.join("super_layout.json");
+    if !src_layout_path.is_file() {
+        bail!(
+            "missing {}; expected an unpacked super directory",
+            src_layout_path.display()
+        );
+    }
+
+    let layout_file = BufReader::new(
+        File::open(&src_layout_path)
+            .with_context(|| format!("failed to open {}", src_layout_path.display()))?,
+    );
+    let lp_meta: LpMetadata = serde_json::from_reader(layout_file)
+        .with_context(|| format!("failed to parse {}", src_layout_path.display()))?;
+
+    let out_layout_path = out_config_dir.join("super_layout.json");
+    if out_dir != super_dir && !out_layout_path.exists() {
+        fs::copy(&src_layout_path, &out_layout_path)?;
+    }
+
+    let candidates: Vec<_> = lp_meta
+        .partitions
+        .iter()
+        .filter(|p| p.size_bytes > 0 && super_dir.join(format!("{}.img", p.name)).is_file())
+        .collect();
+    if candidates.is_empty() {
+        bail!("no partition .img files found in {}", super_dir.display());
+    }
+
+    info!(
+        partitions = candidates.len(),
+        "super_dir.partitions.discovered"
+    );
+
+    let unpacked_baselines: Vec<PartitionBaseline> = candidates
+        .par_iter()
+        .filter_map(|part| {
+            let t_part = Instant::now();
+            let part_img = super_dir.join(format!("{}.img", part.name));
+            let res = (|| -> Result<Option<PartitionBaseline>> {
+                let file = File::open(&part_img)
+                    .with_context(|| format!("failed to open {}", part_img.display()))?;
+                let src = ImageSource::open(&file)?;
+                let reader = PartitionReader::from_whole_image(&src);
+                let vol = match ErofsVolume::open(&reader) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        warn!(
+                            partition = %part.name,
+                            error = %err,
+                            "partition.unpack.skipped_non_erofs"
+                        );
+                        return Ok(None);
+                    }
+                };
+                info!(partition = %part.name, "partition.unpack.start");
+                let part_out = out_dir.join(&part.name);
+                let manifests = vol.extract_all(&part.name, &part_out, apply_xattrs)?;
+                let count = manifests.len();
+                write_partition_metadata(out_config_dir, &part.name, &manifests)?;
+                let pb = compute_partition_baseline(out_config_dir, &part_out, &part.name)?;
+                info!(
+                    partition = %part.name,
+                    entries = count,
+                    elapsed_ms = t_part.elapsed().as_millis(),
+                    "partition.unpacked"
+                );
+                Ok(Some(pb))
+            })();
+            res.transpose()
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let baseline_path = out_config_dir.join("baseline.json");
+    if baseline_path.is_file() {
+        let mut baseline: BaselineMetadata = serde_json::from_reader(BufReader::new(
+            File::open(&baseline_path)
+                .with_context(|| format!("failed to open {}", baseline_path.display()))?,
+        ))?;
+        let mut updated: HashMap<String, PartitionBaseline> = unpacked_baselines
+            .into_iter()
+            .map(|pb| (pb.name.clone(), pb))
+            .collect();
+        for existing in &mut baseline.partitions {
+            if let Some(pb) = updated.remove(&existing.name) {
+                existing.dir_fingerprint = pb.dir_fingerprint;
+                existing.manifest_sha256 = pb.manifest_sha256;
+                existing.fs_config_sha256 = pb.fs_config_sha256;
+                existing.file_contexts_sha256 = pb.file_contexts_sha256;
+            }
+        }
+        let baseline_file = BufWriter::new(File::create(&baseline_path)?);
+        serde_json::to_writer_pretty(baseline_file, &baseline)?;
+    }
+
     Ok(())
 }
 
