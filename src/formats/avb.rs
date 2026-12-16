@@ -277,6 +277,106 @@ pub fn inspect_vbmeta(src: &ImageSource) -> Result<Value> {
     Ok(serde_json::to_value(info)?)
 }
 
+/// Builds a pure-Rust AVB0 `vbmeta.img` (e.g. with `--disable-verity` / `--disable-verification`).
+pub fn run_make_vbmeta(
+    out_path: &std::path::Path,
+    disable_verity: bool,
+    disable_verification: bool,
+    rollback_index: u64,
+) -> Result<()> {
+    let mut flags = 0u32;
+    if disable_verity {
+        flags |= 1; // AVB_VBMETA_IMAGE_FLAGS_HASHTREE_DISABLED
+    }
+    if disable_verification {
+        flags |= 2; // AVB_VBMETA_IMAGE_FLAGS_VERIFICATION_DISABLED
+    }
+    let mut buf = vec![0u8; 4096];
+    buf[0..4].copy_from_slice(AVB_MAGIC);
+    buf[4..8].copy_from_slice(&1u32.to_be_bytes()); // required_libavb_version_major
+    buf[8..12].copy_from_slice(&0u32.to_be_bytes()); // required_libavb_version_minor
+    buf[112..120].copy_from_slice(&rollback_index.to_be_bytes());
+    buf[120..124].copy_from_slice(&flags.to_be_bytes());
+    let rel = b"opreker avb 1.0";
+    buf[136..136 + rel.len()].copy_from_slice(rel);
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(out_path, &buf)?;
+    Ok(())
+}
+
+/// Appends an unsigned AVB0 SHA-256 hash descriptor + 64-byte `AVBf` footer to `image_path`.
+pub fn run_add_hash_footer(
+    image_path: &std::path::Path,
+    partition_name: &str,
+    partition_size: Option<u64>,
+    rollback_index: u64,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let orig = std::fs::read(image_path)?;
+    let orig_len = orig.len() as u64;
+    let digest = Sha256::digest(&orig);
+
+    // Build AVB HashDescriptor (tag = 2)
+    let pname_bytes = partition_name.as_bytes();
+    let hash_alg = b"sha256";
+    let mut desc_body = Vec::new();
+    desc_body.extend_from_slice(&orig_len.to_be_bytes()); // image_size
+    let mut alg_field = [0u8; 32];
+    alg_field[..hash_alg.len()].copy_from_slice(hash_alg);
+    desc_body.extend_from_slice(&alg_field);
+    desc_body.extend_from_slice(&(pname_bytes.len() as u32).to_be_bytes());
+    desc_body.extend_from_slice(&0u32.to_be_bytes()); // salt_len
+    desc_body.extend_from_slice(&(digest.len() as u32).to_be_bytes());
+    desc_body.extend_from_slice(&0u32.to_be_bytes()); // flags
+    desc_body.extend_from_slice(&[0u8; 60]); // reserved
+    desc_body.extend_from_slice(pname_bytes);
+    desc_body.extend_from_slice(&digest);
+    while !desc_body.len().is_multiple_of(8) {
+        desc_body.push(0);
+    }
+
+    let mut desc = Vec::with_capacity(16 + desc_body.len());
+    desc.extend_from_slice(&2u64.to_be_bytes()); // AVB_DESCRIPTOR_TAG_HASH
+    desc.extend_from_slice(&(desc_body.len() as u64).to_be_bytes());
+    desc.extend_from_slice(&desc_body);
+
+    let aux_len = desc.len() as u64;
+    let mut vbmeta = vec![0u8; 256 + desc.len()];
+    vbmeta[0..4].copy_from_slice(AVB_MAGIC);
+    vbmeta[4..8].copy_from_slice(&1u32.to_be_bytes());
+    vbmeta[8..12].copy_from_slice(&0u32.to_be_bytes());
+    vbmeta[20..28].copy_from_slice(&aux_len.to_be_bytes()); // auxiliary_data_block_size
+    vbmeta[60..68].copy_from_slice(&(desc.len() as u64).to_be_bytes()); // descriptors_size
+    vbmeta[112..120].copy_from_slice(&rollback_index.to_be_bytes());
+    let rel = b"opreker avb 1.0";
+    vbmeta[136..136 + rel.len()].copy_from_slice(rel);
+    vbmeta[256..].copy_from_slice(&desc);
+
+    let vbmeta_offset = orig_len.div_ceil(4096) * 4096;
+    let min_total = (vbmeta_offset + vbmeta.len() as u64 + 64).div_ceil(4096) * 4096;
+    let total_size = partition_size.unwrap_or(min_total).max(min_total);
+
+    let mut out = vec![0u8; total_size as usize];
+    out[..orig.len()].copy_from_slice(&orig);
+    out[vbmeta_offset as usize..vbmeta_offset as usize + vbmeta.len()].copy_from_slice(&vbmeta);
+
+    let foff = (total_size - 64) as usize;
+    out[foff..foff + 4].copy_from_slice(AVB_FOOTER_MAGIC);
+    out[foff + 4..foff + 8].copy_from_slice(&1u32.to_be_bytes()); // version_major
+    out[foff + 8..foff + 12].copy_from_slice(&0u32.to_be_bytes()); // version_minor
+    out[foff + 12..foff + 20].copy_from_slice(&orig_len.to_be_bytes());
+    out[foff + 20..foff + 28].copy_from_slice(&vbmeta_offset.to_be_bytes());
+    out[foff + 28..foff + 36].copy_from_slice(&(vbmeta.len() as u64).to_be_bytes());
+
+    std::fs::write(image_path, &out)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

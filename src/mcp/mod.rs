@@ -1,6 +1,6 @@
 use crate::{
-    binary, cli, device, ext4_build, fstab, inspect, kernelsu, lk, magisk, merge, mount, payload,
-    port, repack, sdat, selinux, sparse, unzip, vendor_port,
+    avb, binary, cli, debug, device, ext4_build, fstab, inspect, kernelsu, lk, magisk, merge,
+    mount, payload, port, repack, sdat, selinux, sparse, unzip, vendor_port,
 };
 use anyhow::Result;
 use rmcp::{
@@ -612,6 +612,57 @@ struct ExtractApexParams {
     /// Also unpack the inner apex_payload.img filesystem
     #[serde(default)]
     unpack: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct CheckDepsParams {
+    /// Root directory of unpacked ROM/partition to scan
+    root: PathBuf,
+    /// Optional additional library search directories
+    #[serde(default)]
+    lib_dirs: Vec<PathBuf>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct LogPathParams {
+    /// Path to logcat or pstore log file
+    log: PathBuf,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct InspectDexParams {
+    /// Path to .dex, .jar, or .apk file
+    file: PathBuf,
+    /// Optional substring filter for class names
+    filter: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct AvbMakeVbmetaParams {
+    /// Output vbmeta.img path
+    out: PathBuf,
+    /// Disable dm-verity hashtree
+    #[serde(default)]
+    disable_verity: bool,
+    /// Disable AVB verification
+    #[serde(default)]
+    disable_verification: bool,
+    /// Rollback index (default 0)
+    #[serde(default)]
+    rollback_index: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct AvbAddHashFooterParams {
+    /// Target image path
+    image: PathBuf,
+    /// Partition name (e.g. boot, vendor_boot)
+    partition_name: String,
+    /// Optional total partition size in bytes
+    partition_size: Option<u64>,
+    /// Rollback index (default 0)
+    #[serde(default)]
+    rollback_index: u64,
 }
 
 fn default_ret0() -> String {
@@ -1366,6 +1417,106 @@ impl OprekerMcpServer {
         run_blocking("extract_apex", move || {
             let r = binary::run_extract_apex(&p.apex, p.out.as_deref(), p.unpack)?;
             Ok(serde_json::to_value(r)?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "check_deps",
+        description = "Scan an unpacked ROM/partition directory for ELF64 binaries with missing DT_NEEDED shared libraries",
+        annotations(read_only_hint = true, idempotent_hint = true)
+    )]
+    async fn check_deps(&self, Parameters(p): Parameters<CheckDepsParams>) -> CallToolResult {
+        run_blocking("check_deps", move || {
+            let r = debug::deps::run_check_deps(&p.root, &p.lib_dirs)?;
+            Ok(serde_json::to_value(r)?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "triage_logcat",
+        description = "Analyze an Android logcat dump for FATAL exceptions, native crashes, linker errors, and AVC denials",
+        annotations(read_only_hint = true, idempotent_hint = true)
+    )]
+    async fn triage_logcat(&self, Parameters(p): Parameters<LogPathParams>) -> CallToolResult {
+        run_blocking("triage_logcat", move || {
+            let r = debug::logcat::run_triage_logcat(&p.log)?;
+            Ok(serde_json::to_value(r)?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "triage_pstore",
+        description = "Analyze a Linux pstore / console-ramoops log for kernel panics, oopses, watchdogs, and call traces",
+        annotations(read_only_hint = true, idempotent_hint = true)
+    )]
+    async fn triage_pstore(&self, Parameters(p): Parameters<LogPathParams>) -> CallToolResult {
+        run_blocking("triage_pstore", move || {
+            let r = debug::pstore::run_triage_pstore(&p.log)?;
+            Ok(serde_json::to_value(r)?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "inspect_dex",
+        description = "Inspect a .dex, .jar, or .apk file in pure Rust (headers, class/method counts, class name search)",
+        annotations(read_only_hint = true, idempotent_hint = true)
+    )]
+    async fn inspect_dex(&self, Parameters(p): Parameters<InspectDexParams>) -> CallToolResult {
+        run_blocking("inspect_dex", move || {
+            let r = debug::dex::run_inspect_dex(&p.file, p.filter.as_deref())?;
+            Ok(serde_json::to_value(r)?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "avb_make_vbmeta",
+        description = "Generate a pure-Rust AVB0 vbmeta.img (with optional --disable-verity / --disable-verification)",
+        annotations(read_only_hint = false)
+    )]
+    async fn avb_make_vbmeta(
+        &self,
+        Parameters(p): Parameters<AvbMakeVbmetaParams>,
+    ) -> CallToolResult {
+        if let Err(e) = self.require_write("avb_make_vbmeta") {
+            return e;
+        }
+        run_blocking("avb_make_vbmeta", move || {
+            avb::run_make_vbmeta(
+                &p.out,
+                p.disable_verity,
+                p.disable_verification,
+                p.rollback_index,
+            )?;
+            Ok(json!({ "status": "ok", "out": p.out }))
+        })
+        .await
+    }
+
+    #[tool(
+        name = "avb_add_hash_footer",
+        description = "Append an AVB0 SHA-256 hash descriptor and AVBf footer to an Android image",
+        annotations(read_only_hint = false)
+    )]
+    async fn avb_add_hash_footer(
+        &self,
+        Parameters(p): Parameters<AvbAddHashFooterParams>,
+    ) -> CallToolResult {
+        if let Err(e) = self.require_write("avb_add_hash_footer") {
+            return e;
+        }
+        run_blocking("avb_add_hash_footer", move || {
+            avb::run_add_hash_footer(
+                &p.image,
+                &p.partition_name,
+                p.partition_size,
+                p.rollback_index,
+            )?;
+            Ok(json!({ "status": "ok", "image": p.image, "partition_name": p.partition_name }))
         })
         .await
     }

@@ -1,5 +1,6 @@
 mod cli;
 mod core;
+mod debug;
 mod device;
 mod formats;
 mod fs;
@@ -516,6 +517,61 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         unpack: bool,
     },
+    /// Scan an unpacked ROM/partition directory for ELF64 binaries with missing DT_NEEDED shared libraries
+    CheckDeps {
+        /// Root directory to scan
+        root: PathBuf,
+        /// Additional library search directories (repeatable)
+        #[arg(long)]
+        lib_dir: Vec<PathBuf>,
+    },
+    /// Analyze an Android logcat dump for FATAL exceptions, native crashes, linker errors, and AVC denials
+    TriageLogcat {
+        /// Path to logcat text file
+        log: PathBuf,
+    },
+    /// Analyze a Linux pstore / console-ramoops log for kernel panics, oopses, watchdogs, and call traces
+    TriagePstore {
+        /// Path to pstore / console-ramoops file
+        log: PathBuf,
+    },
+    /// Inspect a .dex, .jar, or .apk file in pure Rust (headers, class counts, class name search)
+    InspectDex {
+        /// Path to .dex, .jar, or .apk file
+        file: PathBuf,
+        /// Optional substring filter for class names
+        #[arg(long)]
+        filter: Option<String>,
+    },
+    /// Generate a pure-Rust AVB0 vbmeta.img (e.g. with --disable-verity --disable-verification)
+    AvbMakeVbmeta {
+        /// Output vbmeta.img path
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Set AVB_VBMETA_IMAGE_FLAGS_HASHTREE_DISABLED
+        #[arg(long, default_value_t = false)]
+        disable_verity: bool,
+        /// Set AVB_VBMETA_IMAGE_FLAGS_VERIFICATION_DISABLED
+        #[arg(long, default_value_t = false)]
+        disable_verification: bool,
+        /// Rollback index (default 0)
+        #[arg(long, default_value_t = 0)]
+        rollback_index: u64,
+    },
+    /// Append an AVB0 SHA-256 hash descriptor and AVBf footer to an image (boot, vendor_boot, dtbo)
+    AvbAddHashFooter {
+        /// Target image file (modified in place)
+        image: PathBuf,
+        /// Partition name recorded in the hash descriptor (e.g. boot, vendor_boot)
+        #[arg(long)]
+        partition_name: String,
+        /// Optional total partition size in bytes
+        #[arg(long)]
+        partition_size: Option<u64>,
+        /// Rollback index (default 0)
+        #[arg(long, default_value_t = 0)]
+        rollback_index: u64,
+    },
     /// Start an agent-native Model Context Protocol (MCP) server over stdio
     #[cfg(feature = "mcp")]
     Mcp {
@@ -957,6 +1013,38 @@ pub fn run() -> Result<()> {
         Commands::ExtractApex { apex, out, unpack } => {
             binary::run_extract_apex(&apex, out.as_deref(), unpack).map(|_| ())
         }
+        Commands::CheckDeps { root, lib_dir } => {
+            let r = debug::deps::run_check_deps(&root, &lib_dir)?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
+            Ok(())
+        }
+        Commands::TriageLogcat { log } => {
+            let r = debug::logcat::run_triage_logcat(&log)?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
+            Ok(())
+        }
+        Commands::TriagePstore { log } => {
+            let r = debug::pstore::run_triage_pstore(&log)?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
+            Ok(())
+        }
+        Commands::InspectDex { file, filter } => {
+            let r = debug::dex::run_inspect_dex(&file, filter.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
+            Ok(())
+        }
+        Commands::AvbMakeVbmeta {
+            out,
+            disable_verity,
+            disable_verification,
+            rollback_index,
+        } => avb::run_make_vbmeta(&out, disable_verity, disable_verification, rollback_index),
+        Commands::AvbAddHashFooter {
+            image,
+            partition_name,
+            partition_size,
+            rollback_index,
+        } => avb::run_add_hash_footer(&image, &partition_name, partition_size, rollback_index),
         #[cfg(feature = "mcp")]
         Commands::Mcp {
             read_only,
