@@ -341,17 +341,23 @@ fn zero_range(file: &File, offset: u64, len: u64) -> Result<()> {
 }
 
 fn copy_reader_to_sink<R: Read>(mut reader: R, sink: &mut DstSink<'_>) -> Result<u64> {
-    let mut buf = vec![0u8; 1024 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        sink.write_bytes(&buf[..n])?;
-        total += n as u64;
+    thread_local! {
+        static COPY_BUF: std::cell::RefCell<Vec<u8>> =
+            std::cell::RefCell::new(vec![0u8; 256 * 1024]);
     }
-    Ok(total)
+    COPY_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let mut total = 0u64;
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            sink.write_bytes(&buf[..n])?;
+            total += n as u64;
+        }
+        Ok(total)
+    })
 }
 
 #[allow(deprecated)]
@@ -499,10 +505,9 @@ fn extract_partition(
     if new_size > 0 {
         file.set_len(new_size)?;
     }
-    for op in &part.operations {
-        apply_operation(src, payload_data_offset, block_size, op, &file)?;
-    }
-    file.sync_data().ok();
+    part.operations
+        .par_iter()
+        .try_for_each(|op| apply_operation(src, payload_data_offset, block_size, op, &file))?;
     drop(file);
 
     if verify
