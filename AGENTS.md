@@ -1,15 +1,15 @@
 # AGENTS.md (opreker)
 
 ## What this is
-- Single-package pure-Rust CLI (`Cargo.toml`, edition 2024, binary `opreker` with alias `opr`, `default-run = "opreker"`) for Android firmware, filesystem, bootloader, and device handling (`inspect`, `unpack`, `repack`, `dump`, `mount`, `umount`, `status`, `convert`, `simg2img`/`img2simg`/`split-sparse`, `merge-super`/`merge-qcom`, `sdat2img`/`img2sdat`, `pack-payload`, `resize-ext4`, `trim-raw`, `patch-fstab`, `patch-contexts`, `selinux-audit`, `te2cil`, `magisk-patch`, `ksu-patch`, `lk-patch`, `port-rom`, `adb`, `fastboot`, `mcp`).
+- Single-package pure-Rust CLI (`Cargo.toml`, edition 2024, library `src/lib.rs` with thin `src/main.rs` (`opreker`) and `src/bin/opr.rs` (`opr`), `default-run = "opreker"`) for Android firmware, filesystem, bootloader, and device handling (`inspect`, `unpack`, `repack`, `dump`, `mount`, `umount`, `status`, `convert`, `simg2img`/`img2simg`/`split-sparse`, `merge-super`/`merge-qcom`/`merge-oplus`, `sdat2img`/`img2sdat`, `pack-payload`, `resize-ext4`, `trim-raw`, `patch-fstab`, `patch-contexts`, `selinux-audit`, `te2cil`, `magisk-patch`, `ksu-patch`, `lk-patch`, `port-rom`, `clean-vendor`, `detect-rom`, `hex-patch`, `elf-stub`, `extract-apex`, `adb`, `fastboot`, `mcp`).
 - Module layout:
   - `src/cli/` — CLI orchestration (`unpack.rs`, `dump.rs`)
   - `src/core/` — `baseline.rs`, `format.rs`, `inspect.rs`, `repack.rs`, `mount.rs`, `overlay.rs`
   - `src/device/` — pure-Rust device transport (`adb.rs` via `adb_client`, `fastboot.rs` via `nusb`)
   - `src/fs/` — pure-Rust filesystem readers/builders (`erofs`, `erofs_build`, `ext4`, `ext4_build`, `f2fs`, `f2fs_build`, `romfs`, `squashfs`)
   - `src/formats/` — container/firmware formats (`sparse`, `lp`, `boot`, `ramdisk`, `dtbo`, `avb`, `boot_artifacts`, `payload`, `sdat`, `merge`, `logo`, `splash`, `amlogic`, `rockchip`, `kdz`, `pac`, `ofp`, `ozip`, `vendor_fmt`, `archive`, `unzip`)
-  - `src/mcp/` — agent-native MCP stdio server (`rmcp`, `schemars`, `tokio`, feature-gated via `mcp`)
-  - `src/patch/` — ROM/bootloader patchers (`magisk`, `kernelsu`, `lk`, `fstab`, `selinux`, `port`)
+  - `src/mcp/` — agent-native MCP stdio server (`rmcp`, `schemars`, `tokio`, feature-gated via `mcp`, 42 tools)
+  - `src/patch/` — ROM/bootloader patchers (`magisk`, `kernelsu`, `lk`, `fstab`, `selinux`, `port`, `vendor_port`, `binary`)
   - `src/util/` — shared primitives (`posix`, `temp::TempDir`, `zip_util`, `progress`)
 
 ## Commands
@@ -30,3 +30,4 @@
 - `--jobs` initializes the global Rayon pool once per process (do not pass `Some(n)` inside unit tests).
 - `tmp/` and `target/` are gitignored; never commit local firmware artifacts.
 - Upstream references, specifications, and crate attributions are tracked in `CREDITS.md`; update it when adding features inspired by external repos.
+- Feature guides live in `docs/` (`MCP.md`, `CLI.md`, `FORMATS.md`, `PATCHING.md`, `DEVICE.md`).
