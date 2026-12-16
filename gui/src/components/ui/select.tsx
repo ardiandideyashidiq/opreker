@@ -28,17 +28,60 @@ export function Select({
   ariaLabel,
 }: SelectProps) {
   const [open, setOpen] = React.useState(false);
+  const [openUpward, setOpenUpward] = React.useState(false);
+  const [maxListHeight, setMaxListHeight] = React.useState<number>(320);
+  const [focusedIndex, setFocusedIndex] = React.useState<number>(-1);
   const containerRef = React.useRef<HTMLDivElement>(null);
+  const triggerRef = React.useRef<HTMLButtonElement>(null);
   const listId = React.useId();
 
   const selected = options.find((opt) => opt.value === value);
 
+  const computePlacement = React.useCallback(() => {
+    const el = triggerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const spaceBelow = window.innerHeight - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    const flip = spaceBelow < 220 && spaceAbove > spaceBelow;
+    setOpenUpward(flip);
+    const available = Math.max(120, flip ? spaceAbove : spaceBelow);
+    setMaxListHeight(Math.min(available, Math.round(window.innerHeight * 0.7)));
+  }, []);
+
   React.useEffect(() => {
     if (!open) return;
 
+    computePlacement();
+    const selectedIdx = options.findIndex((o) => o.value === value);
+    setFocusedIndex(selectedIdx >= 0 ? selectedIdx : 0);
+
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
+        e.preventDefault();
         setOpen(false);
+        triggerRef.current?.focus();
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setFocusedIndex((i) => (options.length ? (i + 1) % options.length : -1));
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setFocusedIndex((i) =>
+          options.length ? (i - 1 + options.length) % options.length : -1
+        );
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        if (options.length) setFocusedIndex(0);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        if (options.length) setFocusedIndex(options.length - 1);
+      } else if (e.key === "Enter" || e.key === " ") {
+        if (focusedIndex >= 0 && options[focusedIndex]) {
+          e.preventDefault();
+          onValueChange(options[focusedIndex].value);
+          setOpen(false);
+          triggerRef.current?.focus();
+        }
       }
     }
 
@@ -52,16 +95,19 @@ export function Select({
     }
 
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", computePlacement);
     document.addEventListener("mousedown", onPointerDown);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", computePlacement);
       document.removeEventListener("mousedown", onPointerDown);
     };
-  }, [open]);
+  }, [open, options, value, focusedIndex, onValueChange, computePlacement]);
 
   return (
     <div ref={containerRef} className={cn("relative w-full", className)}>
       <button
+        ref={triggerRef}
         type="button"
         disabled={disabled}
         aria-haspopup="listbox"
@@ -95,16 +141,22 @@ export function Select({
         <div
           id={listId}
           role="listbox"
-          className="absolute left-0 right-0 z-50 mt-1.5 max-h-[70vh] space-y-1 overflow-y-auto rounded-lg border border-border bg-popover p-1.5 text-popover-foreground shadow-lg"
+          style={{ maxHeight: maxListHeight }}
+          className={cn(
+            "absolute left-0 right-0 z-50 space-y-1 overflow-y-auto rounded-lg border border-border bg-popover p-1.5 text-popover-foreground shadow-lg",
+            openUpward ? "bottom-full mb-1.5" : "top-full mt-1.5"
+          )}
         >
-          {options.map((opt) => {
+          {options.map((opt, idx) => {
             const isSelected = opt.value === value;
+            const isFocused = idx === focusedIndex;
             return (
               <button
                 key={opt.value}
                 type="button"
                 role="option"
                 aria-selected={isSelected}
+                onMouseEnter={() => setFocusedIndex(idx)}
                 onClick={() => {
                   onValueChange(opt.value);
                   setOpen(false);
@@ -113,7 +165,9 @@ export function Select({
                   "flex w-full items-center justify-between gap-3 rounded-md px-3 py-2.5 text-left text-sm transition-colors cursor-pointer",
                   isSelected
                     ? "bg-accent text-accent-foreground font-medium"
-                    : "text-popover-foreground hover:bg-accent/70 hover:text-accent-foreground"
+                    : isFocused
+                      ? "bg-accent/70 text-accent-foreground"
+                      : "text-popover-foreground hover:bg-accent/70 hover:text-accent-foreground"
                 )}
               >
                 <div className="min-w-0">
