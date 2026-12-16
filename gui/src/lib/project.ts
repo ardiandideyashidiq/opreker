@@ -138,11 +138,17 @@ function normalizeProjectList(raw: unknown): ProjectListResponse {
 function normalizeProjectScan(raw: unknown): ProjectScan | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
+  const metaObj =
+    obj.project && typeof obj.project === "object"
+      ? (obj.project as Record<string, unknown>)
+      : obj.metadata && typeof obj.metadata === "object"
+        ? (obj.metadata as Record<string, unknown>)
+        : undefined;
   const name =
     typeof obj.name === "string"
       ? obj.name
-      : obj.metadata && typeof obj.metadata === "object" && typeof (obj.metadata as Record<string, unknown>).name === "string"
-        ? String((obj.metadata as Record<string, unknown>).name)
+      : metaObj && typeof metaObj.name === "string"
+        ? metaObj.name
         : "";
   if (!name) return null;
 
@@ -155,6 +161,47 @@ function normalizeProjectScan(raw: unknown): ProjectScan | null {
 
   const joinSub = (sub: string) => (projectDir ? `${projectDir.replace(/[\\/]+$/, "")}/${sub}` : sub);
 
+  const normalizeFileList = (arr: unknown): OriginFile[] =>
+    Array.isArray(arr)
+      ? arr
+          .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
+          .map((e) => ({
+            name: typeof e.name === "string" ? e.name : "",
+            path: typeof e.path === "string" ? e.path : "",
+            size:
+              typeof e.size === "number"
+                ? e.size
+                : typeof e.size_bytes === "number"
+                  ? e.size_bytes
+                  : 0,
+          }))
+      : [];
+
+  const normalizeWorkList = (arr: unknown): WorkTarget[] =>
+    Array.isArray(arr)
+      ? arr
+          .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
+          .map((e) => ({
+            name: typeof e.name === "string" ? e.name : "",
+            path: typeof e.path === "string" ? e.path : "",
+            size: typeof e.size === "number" ? e.size : null,
+            mode: typeof e.mode === "string" ? e.mode : null,
+            format:
+              typeof e.format === "string"
+                ? e.format
+                : typeof e.detected_format === "string"
+                  ? e.detected_format
+                  : null,
+            lossless_passthrough:
+              typeof e.lossless_passthrough === "boolean" ? e.lossless_passthrough : null,
+            has_baseline: typeof e.has_baseline === "boolean" ? e.has_baseline : undefined,
+            status:
+              e.status && typeof e.status === "object"
+                ? (e.status as WorkspaceStatusJson)
+                : null,
+          }))
+      : [];
+
   return {
     name,
     root: typeof obj.root === "string" ? obj.root : undefined,
@@ -163,13 +210,10 @@ function normalizeProjectScan(raw: unknown): ProjectScan | null {
     work_dir: typeof obj.work_dir === "string" ? obj.work_dir : joinSub("work"),
     out_dir: typeof obj.out_dir === "string" ? obj.out_dir : joinSub("out"),
     logs_dir: typeof obj.logs_dir === "string" ? obj.logs_dir : joinSub("logs"),
-    metadata:
-      obj.metadata && typeof obj.metadata === "object"
-        ? (obj.metadata as ProjectSummary)
-        : undefined,
-    origin: Array.isArray(obj.origin) ? (obj.origin as OriginFile[]) : [],
-    work: Array.isArray(obj.work) ? (obj.work as WorkTarget[]) : [],
-    out: Array.isArray(obj.out) ? (obj.out as OutputFile[]) : [],
+    metadata: metaObj ? (metaObj as unknown as ProjectSummary) : undefined,
+    origin: normalizeFileList(obj.origin),
+    work: normalizeWorkList(obj.work),
+    out: normalizeFileList(obj.out),
   };
 }
 

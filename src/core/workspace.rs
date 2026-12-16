@@ -67,7 +67,8 @@ pub struct ProjectList {
 
 /// Returns the default projects root directory:
 /// `$OPREKER_PROJECTS_DIR`, else `$XDG_DATA_HOME/opreker/projects`,
-/// else `$HOME/.local/share/opreker/projects`, else `<temp_dir>/opreker_projects`.
+/// else `$HOME/.local/share/opreker/projects` (or `%LOCALAPPDATA%\opreker\projects` /
+/// `%USERPROFILE%\.local\share\opreker\projects` on Windows), else `<temp_dir>/opreker_projects`.
 pub fn default_projects_root() -> PathBuf {
     if let Some(dir) = std::env::var_os("OPREKER_PROJECTS_DIR")
         && !dir.is_empty()
@@ -79,10 +80,26 @@ pub fn default_projects_root() -> PathBuf {
     {
         return PathBuf::from(xdg).join("opreker").join("projects");
     }
+    #[cfg(windows)]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+        && !local_app_data.is_empty()
+    {
+        return PathBuf::from(local_app_data).join("opreker").join("projects");
+    }
     if let Some(home) = std::env::var_os("HOME")
         && !home.is_empty()
     {
         return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("opreker")
+            .join("projects");
+    }
+    #[cfg(windows)]
+    if let Some(profile) = std::env::var_os("USERPROFILE")
+        && !profile.is_empty()
+    {
+        return PathBuf::from(profile)
             .join(".local")
             .join("share")
             .join("opreker")
