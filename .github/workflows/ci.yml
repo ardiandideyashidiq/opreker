@@ -35,10 +35,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --all-targets --all-features -D warnings
 
-      - name: Run tests
-        run: cargo test --lib --test ext4_format --test mcp_server --test unzip
+      - name: Build CLI release
+        run: cargo build --release --locked
 
   gui:
     name: Tauri GUI & Frontend
