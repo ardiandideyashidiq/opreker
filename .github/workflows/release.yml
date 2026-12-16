@@ -99,7 +99,7 @@ jobs:
         if: startsWith(matrix.platform, 'ubuntu-')
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils libfuse3-dev pkg-config
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils libfuse3-dev pkg-config zstd
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -185,6 +185,60 @@ jobs:
           ARCHIVE="opreker-desktop-${{ matrix.label }}.zip"
           (cd dist-win-bundle && 7z a "../${ARCHIVE}" .)
           gh release upload "${{ needs.prepare.outputs.tag_name }}" "$ARCHIVE" --clobber
+
+      - name: Build and upload Arch pacman package (.pkg.tar.zst)
+        if: matrix.os_type == 'unix'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          if [[ "${{ matrix.label }}" == "linux-arm64" ]]; then
+            ARCH="aarch64"
+          else
+            ARCH="x86_64"
+          fi
+          PKG_DIR="dist-arch"
+          rm -rf "$PKG_DIR"
+          mkdir -p "$PKG_DIR/usr/bin" \
+                   "$PKG_DIR/usr/share/icons/hicolor/128x128/apps" \
+                   "$PKG_DIR/usr/share/applications"
+
+          install -Dm755 "target/release/opreker" "$PKG_DIR/usr/bin/opreker"
+          install -Dm755 "gui/src-tauri/target/release/opreker-gui" "$PKG_DIR/usr/bin/opreker-gui"
+          install -Dm644 "gui/src-tauri/icons/128x128.png" "$PKG_DIR/usr/share/icons/hicolor/128x128/apps/opreker.png"
+          cat > "$PKG_DIR/usr/share/applications/opreker.desktop" <<'EOF'
+          [Desktop Entry]
+          Name=opreker
+          Comment=Pure-Rust Android Firmware & Device Workbench
+          Exec=opreker-gui
+          Icon=opreker
+          Terminal=false
+          Type=Application
+          Categories=Development;Utility;
+          EOF
+
+          SIZE=$(du -sb "$PKG_DIR" | awk '{print $1}')
+          BUILDDATE=$(date -u +%s)
+          cat > "$PKG_DIR/.PKGINFO" <<EOF
+          pkgname = opreker
+          pkgbase = opreker
+          pkgver = 0.1.0-1
+          pkgdesc = Pure-Rust Android firmware, filesystem, bootloader, and device workbench (CLI + Tauri GUI)
+          url = https://github.com/${{ github.repository }}
+          builddate = ${BUILDDATE}
+          packager = GitHub Actions <actions@github.com>
+          size = ${SIZE}
+          arch = ${ARCH}
+          license = MIT
+          depend = webkit2gtk-4.1
+          depend = gtk3
+          depend = libayatana-appindicator
+          depend = fuse3
+          EOF
+
+          PKG_FILE="opreker-0.1.0-1-${ARCH}.pkg.tar.zst"
+          tar --zstd -cf "$PKG_FILE" -C "$PKG_DIR" .PKGINFO usr
+          gh release upload "${{ needs.prepare.outputs.tag_name }}" "$PKG_FILE" --clobber
 
       - name: Upload CLI archive to GitHub Release
         env:
