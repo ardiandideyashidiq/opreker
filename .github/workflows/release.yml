@@ -149,6 +149,23 @@ jobs:
           generateReleaseNotes: ${{ github.ref_type == 'tag' }}
           args: ${{ matrix.tauri_args }}
 
+      - name: Archive Windows installers (.exe & .msi)
+        if: matrix.os_type == 'windows'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          if [[ -n "${{ matrix.target }}" ]]; then
+            BUNDLE_DIR="gui/src-tauri/target/${{ matrix.target }}/release/bundle"
+          else
+            BUNDLE_DIR="gui/src-tauri/target/release/bundle"
+          fi
+          mkdir -p dist-win-bundle
+          find "$BUNDLE_DIR" -maxdepth 2 \( -name "*.exe" -o -name "*.msi" \) -exec cp {} dist-win-bundle/ \;
+          ARCHIVE="opreker-desktop-${{ matrix.label }}.zip"
+          (cd dist-win-bundle && 7z a "../${ARCHIVE}" .)
+          gh release upload "${{ needs.prepare.outputs.tag_name }}" "$ARCHIVE" --clobber
+
       - name: Upload CLI archive to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
