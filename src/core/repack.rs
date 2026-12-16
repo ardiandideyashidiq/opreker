@@ -1579,6 +1579,287 @@ fn run_repack_partition_in_super(
     Ok(())
 }
 
+/// Returns structured status JSON for a FUSE mountpoint or unpacked workspace directory.
+pub fn status_json(dir: &Path) -> Result<serde_json::Value> {
+    use crate::overlay::summarize_delta;
+    use serde_json::json;
+
+    let state_dir = state_dir_for_mount(dir);
+    if state_dir.join("state.json").is_file() {
+        let state = load_mount_state(&state_dir)?;
+        let summary = summarize_delta(&state_dir, &state.partitions)?;
+        let delta_map: HashMap<&str, (usize, usize)> = summary
+            .iter()
+            .map(|(name, writes, deletes)| (name.as_str(), (*writes, *deletes)))
+            .collect();
+
+        let partitions: Vec<serde_json::Value> = state
+            .partitions
+            .iter()
+            .map(|part| {
+                let (writes, deletes) = delta_map.get(part.as_str()).copied().unwrap_or((0, 0));
+                let part_state = if writes > 0 || deletes > 0 {
+                    "modified"
+                } else {
+                    "clean"
+                };
+                json!({
+                    "name": part,
+                    "state": part_state,
+                    "format": "erofs",
+                    "details": {
+                        "writes": writes,
+                        "deletes": deletes,
+                        "is_super": state.is_super,
+                    }
+                })
+            })
+            .collect();
+
+        return Ok(json!({
+            "target": dir.display().to_string(),
+            "mode": "fuse_mount",
+            "lossless_passthrough": summary.is_empty(),
+            "partitions": partitions,
+        }));
+    }
+
+    let config_dir = dir.join("config");
+    let layout_path = config_dir.join("super_layout.json");
+    let baseline_path = config_dir.join("baseline.json");
+
+    let parse_baseline = |path: &Path| -> Result<Option<(BaselineMetadata, bool)>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let b: BaselineMetadata = serde_json::from_slice(&fs::read(path)?)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        let img_path = dir.join(&b.baseline_image_relpath);
+        let img_ok = img_path.is_file()
+            && fs::metadata(&img_path)
+                .map(|m| m.len() == b.original_size)
+                .unwrap_or(false);
+        Ok(Some((b, img_ok)))
+    };
+
+    if layout_path.is_file() {
+        let lp_meta: LpMetadata = serde_json::from_slice(&fs::read(&layout_path)?)
+            .with_context(|| format!("failed to parse {}", layout_path.display()))?;
+        let non_empty: Vec<_> = lp_meta
+            .partitions
+            .iter()
+            .filter(|p| p.size_bytes > 0)
+            .collect();
+
+        let baseline_info = parse_baseline(&baseline_path)?;
+        let (baseline_opt, baseline_img_ok) = match baseline_info {
+            Some((b, ok)) => (Some(b), ok),
+            None => (None, false),
+        };
+
+        let mut super_layout_unchanged = false;
+        let pb_map: HashMap<&str, &PartitionBaseline> = if let Some(ref b) = baseline_opt
+            && b.is_super
+        {
+            if let Some(ref expected_hash) = b.super_layout_sha256 {
+                super_layout_unchanged = sha256_file(&layout_path)? == *expected_hash;
+            }
+            b.partitions
+                .iter()
+                .map(|pb| (pb.name.as_str(), pb))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        let mut all_clean = true;
+        let mut partitions = Vec::with_capacity(non_empty.len());
+
+        for part in &non_empty {
+            let part_dir = dir.join(&part.name);
+            let manifest_path = config_dir.join(format!("{}_manifest.json", part.name));
+            let part_img = dir.join(format!("{}.img", part.name));
+
+            let has_dir = part_dir.is_dir();
+            let has_manifest = manifest_path.is_file();
+            let has_img = part_img.is_file();
+
+            let detected_fmt: Option<String> = if has_manifest {
+                Some("erofs".to_string())
+            } else if has_img {
+                File::open(&part_img)
+                    .ok()
+                    .and_then(|f| ImageSource::open(&f).ok())
+                    .and_then(|src| crate::format::detect_kind(&src).ok())
+                    .map(|k| k.as_str().to_string())
+            } else {
+                None
+            };
+
+            let (part_state, details) = if !has_dir && !has_img {
+                all_clean = false;
+                (
+                    "missing",
+                    json!({
+                        "size_bytes": part.size_bytes,
+                        "reason": "partition directory and image missing",
+                    }),
+                )
+            } else if let Some(pb) = pb_map.get(part.name.as_str()) {
+                let clean = if has_dir && has_manifest {
+                    is_partition_unmodified(&config_dir, &part_dir, pb)?
+                } else if pb.image_sha256.is_some() && has_img {
+                    is_partition_image_unmodified(&part_img, pb)?
+                } else {
+                    false
+                };
+                if !clean {
+                    all_clean = false;
+                }
+                (
+                    if clean { "clean" } else { "modified" },
+                    json!({
+                        "size_bytes": part.size_bytes,
+                        "unpacked_dir": has_dir,
+                        "has_manifest": has_manifest,
+                        "raw_image": has_img,
+                    }),
+                )
+            } else {
+                all_clean = false;
+                (
+                    "modified",
+                    json!({
+                        "size_bytes": part.size_bytes,
+                        "unpacked_dir": has_dir,
+                        "has_manifest": has_manifest,
+                        "raw_image": has_img,
+                        "reason": if baseline_opt.is_some() {
+                            "partition missing from baseline"
+                        } else {
+                            "no baseline.json"
+                        },
+                    }),
+                )
+            };
+
+            partitions.push(json!({
+                "name": part.name,
+                "state": part_state,
+                "format": detected_fmt,
+                "details": details,
+            }));
+        }
+
+        let lossless_passthrough = baseline_img_ok
+            && super_layout_unchanged
+            && all_clean
+            && baseline_opt
+                .as_ref()
+                .is_some_and(|b| b.is_super && b.partitions.len() == non_empty.len());
+
+        return Ok(json!({
+            "target": dir.display().to_string(),
+            "mode": "super_unpacked",
+            "lossless_passthrough": lossless_passthrough,
+            "partitions": partitions,
+        }));
+    }
+
+    if let Some((b, baseline_img_ok)) = parse_baseline(&baseline_path)?
+        && !b.is_super
+        && b.partitions.len() == 1
+    {
+        let pb = &b.partitions[0];
+        let part_dir = dir.join(&pb.name);
+        let manifest_path = config_dir.join(format!("{}_manifest.json", pb.name));
+        let (part_state, clean) = if !part_dir.is_dir() {
+            ("missing", false)
+        } else {
+            let c = is_partition_unmodified(&config_dir, &part_dir, pb)?;
+            (if c { "clean" } else { "modified" }, c)
+        };
+        let lossless_passthrough = baseline_img_ok && clean;
+        return Ok(json!({
+            "target": dir.display().to_string(),
+            "mode": "partition_unpacked",
+            "lossless_passthrough": lossless_passthrough,
+            "partitions": [{
+                "name": pb.name,
+                "state": part_state,
+                "format": "erofs",
+                "details": {
+                    "unpacked_dir": part_dir.is_dir(),
+                    "has_manifest": manifest_path.is_file(),
+                    "original_is_sparse": b.original_is_sparse,
+                }
+            }],
+        }));
+    }
+
+    const CONFIG_MODES: &[(&str, &str)] = &[
+        ("boot.json", "boot"),
+        ("dtbo.json", "dtbo"),
+        ("logo.json", "logo"),
+        ("kdz.json", "kdz"),
+        ("dz.json", "dz"),
+        ("amlogic.json", "amlogic"),
+        ("rockchip.json", "rockchip"),
+        ("romfs.json", "romfs"),
+    ];
+    for &(cfg_file, kind) in CONFIG_MODES {
+        if config_dir.join(cfg_file).is_file() {
+            return Ok(json!({
+                "target": dir.display().to_string(),
+                "mode": format!("{kind}_unpacked"),
+                "lossless_passthrough": false,
+                "partitions": [{
+                    "name": kind,
+                    "state": "modified",
+                    "format": kind,
+                    "details": {
+                        "config": cfg_file,
+                    }
+                }],
+            }));
+        }
+    }
+
+    if let Some(parent_dir) = dir.parent()
+        && let Some(part_name) = dir.file_name().and_then(|s| s.to_str())
+    {
+        let parent_config_dir = parent_dir.join("config");
+        let manifest_path = parent_config_dir.join(format!("{part_name}_manifest.json"));
+        if dir.is_dir() && manifest_path.is_file() {
+            let parent_baseline = parent_config_dir.join("baseline.json");
+            let mut clean = false;
+            if parent_baseline.is_file() {
+                let b: BaselineMetadata = serde_json::from_slice(&fs::read(&parent_baseline)?)
+                    .with_context(|| format!("failed to parse {}", parent_baseline.display()))?;
+                if let Some(pb) = b.partitions.iter().find(|p| p.name == part_name) {
+                    clean = is_partition_unmodified(&parent_config_dir, dir, pb)?;
+                }
+            }
+            return Ok(json!({
+                "target": dir.display().to_string(),
+                "mode": "super_partition_unpacked",
+                "lossless_passthrough": clean,
+                "partitions": [{
+                    "name": part_name,
+                    "state": if clean { "clean" } else { "modified" },
+                    "format": "erofs",
+                    "details": {
+                        "unpacked_dir": true,
+                        "has_manifest": true,
+                    }
+                }],
+            }));
+        }
+    }
+
+    bail!("no opreker workspace or mount state found at {}", dir.display())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

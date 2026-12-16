@@ -199,6 +199,119 @@ pub async fn workspace_status(app: AppHandle, dir: String) -> Result<CommandOutp
 }
 
 #[tauri::command]
+pub async fn workspace_status_json(app: AppHandle, dir: String) -> Result<CommandOutput, String> {
+    let args = vec!["status".into(), dir, "--json".into()];
+    tauri::async_runtime::spawn_blocking(move || exec_opreker(&app, &args))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn push_project_root(args: &mut Vec<String>, root: Option<String>) {
+    if let Some(r) = root.filter(|s| !s.trim().is_empty()) {
+        args.push("--root".into());
+        args.push(r);
+    }
+}
+
+async fn run_project_cmd(app: AppHandle, args: Vec<String>) -> Result<CommandOutput, String> {
+    tauri::async_runtime::spawn_blocking(move || exec_opreker(&app, &args))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn project_list(app: AppHandle, root: Option<String>) -> Result<CommandOutput, String> {
+    let mut args = vec!["project".into(), "list".into(), "--json".into()];
+    push_project_root(&mut args, root);
+    run_project_cmd(app, args).await
+}
+
+#[tauri::command]
+pub async fn project_init(
+    app: AppHandle,
+    name: String,
+    root: Option<String>,
+) -> Result<CommandOutput, String> {
+    let mut args = vec!["project".into(), "init".into(), name, "--json".into()];
+    push_project_root(&mut args, root);
+    run_project_cmd(app, args).await
+}
+
+#[tauri::command]
+pub async fn project_open(
+    app: AppHandle,
+    name: String,
+    root: Option<String>,
+) -> Result<CommandOutput, String> {
+    let mut args = vec!["project".into(), "open".into(), name, "--json".into()];
+    push_project_root(&mut args, root);
+    run_project_cmd(app, args).await
+}
+
+#[tauri::command]
+pub async fn project_scan(
+    app: AppHandle,
+    name: Option<String>,
+    root: Option<String>,
+) -> Result<CommandOutput, String> {
+    let mut args = vec!["project".into(), "scan".into()];
+    if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
+        args.push(n);
+    }
+    args.push("--json".into());
+    push_project_root(&mut args, root);
+    run_project_cmd(app, args).await
+}
+
+#[tauri::command]
+pub async fn project_delete(
+    app: AppHandle,
+    name: String,
+    root: Option<String>,
+) -> Result<CommandOutput, String> {
+    let mut args = vec!["project".into(), "delete".into(), name, "--json".into()];
+    push_project_root(&mut args, root);
+    run_project_cmd(app, args).await
+}
+
+#[tauri::command]
+pub async fn import_to_origin(origin_dir: String, source_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let src = PathBuf::from(&source_path);
+        let file_name = src
+            .file_name()
+            .ok_or_else(|| format!("Invalid source path: {}", source_path))?;
+        if !src.is_file() {
+            return Err(format!("Source file does not exist: {}", source_path));
+        }
+
+        let origin = PathBuf::from(&origin_dir);
+        std::fs::create_dir_all(&origin)
+            .map_err(|e| format!("Failed to create origin directory {}: {}", origin.display(), e))?;
+
+        let dest = origin.join(file_name);
+        if let (Ok(src_canon), Ok(dest_canon)) = (src.canonicalize(), dest.canonicalize()) {
+            if src_canon == dest_canon {
+                return Ok(dest.to_string_lossy().into_owned());
+            }
+        }
+
+        std::fs::copy(&src, &dest).map_err(|e| {
+            format!(
+                "Failed to copy {} to {}: {}",
+                src.display(),
+                dest.display(),
+                e
+            )
+        })?;
+
+        Ok(dest.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn list_devices(app: AppHandle, mode: String) -> Result<CommandOutput, String> {
     let args = match mode.as_str() {
         "fastboot" => vec!["fastboot".into(), "devices".into()],

@@ -9,7 +9,7 @@ mod mcp;
 mod patch;
 mod util;
 
-pub(crate) use core::{baseline, format, inspect, mount, overlay, repack};
+pub(crate) use core::{baseline, format, inspect, mount, overlay, repack, workspace};
 pub(crate) use formats::{
     amlogic, archive, avb, boot, boot_artifacts, dtbo, kdz, logo, lp, merge, ofp, ozip, pac,
     payload, ramdisk, rockchip, sdat, sparse, splash, unzip, vendor_fmt,
@@ -118,8 +118,11 @@ enum Commands {
     },
     /// Show modified partitions and delta summary for a mounted/unmounted workspace
     Status {
-        /// Mountpoint directory
+        /// Mountpoint or unpacked workspace directory
         mountpoint: PathBuf,
+        /// Emit machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Extract a ZIP archive in parallel using pure Rust
     Unzip {
@@ -572,6 +575,17 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         rollback_index: u64,
     },
+    /// Manage opreker ROM project workspaces (origin/, work/, out/, logs/)
+    Project {
+        /// Custom projects root directory (overrides $OPREKER_PROJECTS_DIR / XDG default)
+        #[arg(long, global = true)]
+        root: Option<PathBuf>,
+        /// Emit machine-readable JSON
+        #[arg(long, global = true, default_value_t = false)]
+        json: bool,
+        #[command(subcommand)]
+        action: ProjectCmd,
+    },
     /// Start an agent-native Model Context Protocol (MCP) server over stdio
     #[cfg(feature = "mcp")]
     Mcp {
@@ -622,6 +636,38 @@ enum AdbCmd {
     Install { apk: PathBuf },
     /// Reboot device (optional target: system, bootloader, recovery, fastboot, sideload)
     Reboot { target: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum ProjectCmd {
+    /// Initialize a new project workspace
+    Init {
+        /// Project name
+        name: String,
+        /// Optional super partition size in bytes
+        #[arg(long)]
+        super_size: Option<u64>,
+        /// Optional active A/B slot (e.g. a, b)
+        #[arg(long)]
+        active_slot: Option<String>,
+    },
+    /// List existing projects in the workspace root
+    List,
+    /// Open an existing project and update workspace recents
+    Open {
+        /// Project name
+        name: String,
+    },
+    /// Scan a project's origin/, work/, and out/ directories
+    Scan {
+        /// Project name
+        name: String,
+    },
+    /// Delete a project workspace
+    Delete {
+        /// Project name
+        name: String,
+    },
 }
 
 pub fn run() -> Result<()> {
@@ -708,7 +754,15 @@ pub fn run() -> Result<()> {
             mountpoint,
             discard,
         } => mount::run_umount(&mountpoint, discard),
-        Commands::Status { mountpoint } => mount::run_status(&mountpoint),
+        Commands::Status { mountpoint, json } => {
+            if json {
+                let v = repack::status_json(&mountpoint)?;
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                Ok(())
+            } else {
+                mount::run_status(&mountpoint)
+            }
+        }
         Commands::Unzip {
             archive,
             out,
@@ -1045,10 +1099,94 @@ pub fn run() -> Result<()> {
             partition_size,
             rollback_index,
         } => avb::run_add_hash_footer(&image, &partition_name, partition_size, rollback_index),
+        Commands::Project { root, json, action } => run_project_cmd(root.as_deref(), json, action),
         #[cfg(feature = "mcp")]
         Commands::Mcp {
             read_only,
             allow_device_write,
         } => mcp::run_mcp_server(read_only, allow_device_write),
     }
+}
+
+fn run_project_cmd(root: Option<&Path>, json: bool, action: ProjectCmd) -> Result<()> {
+    match action {
+        ProjectCmd::Init {
+            name,
+            super_size,
+            active_slot,
+        } => {
+            let meta = workspace::init_project(&name, root, None, super_size, active_slot)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&meta)?);
+            } else {
+                println!("Initialized project '{}' ({})", meta.name, meta.created_at);
+            }
+        }
+        ProjectCmd::List => {
+            let list = workspace::list_projects(root)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                println!("Projects root: {}", list.root.display());
+                if let Some(ref last) = list.last_project {
+                    println!("Last project:  {last}");
+                }
+                if list.projects.is_empty() {
+                    println!("No projects found.");
+                } else {
+                    for p in &list.projects {
+                        println!("  - {} (updated {})", p.name, p.updated_at);
+                    }
+                }
+            }
+        }
+        ProjectCmd::Open { name } => {
+            let meta = workspace::open_project(&name, root)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&meta)?);
+            } else {
+                println!("Opened project '{}' (updated {})", meta.name, meta.updated_at);
+            }
+        }
+        ProjectCmd::Scan { name } => {
+            let scan = workspace::scan_project(&name, root)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&scan)?);
+            } else {
+                println!("Project: {} ({})", scan.project.name, scan.project_dir.display());
+                println!("  origin/: {} file(s)", scan.origin.len());
+                for f in &scan.origin {
+                    println!("    - {} ({} bytes)", f.name, f.size_bytes);
+                }
+                println!("  work/:   {} dir(s)", scan.work.len());
+                for w in &scan.work {
+                    println!(
+                        "    - {} (format: {}, baseline: {})",
+                        w.name,
+                        w.detected_format.as_deref().unwrap_or("unknown"),
+                        w.has_baseline
+                    );
+                }
+                println!("  out/:    {} file(s)", scan.out.len());
+                for f in &scan.out {
+                    println!("    - {} ({} bytes)", f.name, f.size_bytes);
+                }
+            }
+        }
+        ProjectCmd::Delete { name } => {
+            workspace::delete_project(&name, root)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "deleted",
+                        "name": name,
+                    }))?
+                );
+            } else {
+                println!("Deleted project '{name}'");
+            }
+        }
+    }
+    Ok(())
 }

@@ -1,6 +1,6 @@
 use crate::{
     avb, binary, cli, debug, device, ext4_build, fstab, inspect, kernelsu, lk, magisk, merge,
-    mount, payload, port, repack, sdat, selinux, sparse, unzip, vendor_port,
+    mount, payload, port, repack, sdat, selinux, sparse, unzip, vendor_port, workspace,
 };
 use anyhow::Result;
 use rmcp::{
@@ -141,8 +141,39 @@ struct UmountParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct StatusParams {
-    /// Mountpoint directory
+    /// Mountpoint or unpacked workspace directory
     mountpoint: PathBuf,
+    /// Return structured workspace/partition status JSON via repack::status_json
+    #[serde(default)]
+    json: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ProjectInitParams {
+    /// Project name
+    name: String,
+    /// Optional custom projects root directory
+    root: Option<PathBuf>,
+    /// Optional ROM metadata JSON
+    rom_info: Option<Value>,
+    /// Optional super partition size in bytes
+    super_size: Option<u64>,
+    /// Optional active A/B slot (e.g. "a", "b")
+    active_slot: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ProjectListParams {
+    /// Optional custom projects root directory
+    root: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ProjectNameParams {
+    /// Project name
+    name: String,
+    /// Optional custom projects root directory
+    root: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -710,13 +741,97 @@ impl OprekerMcpServer {
 
     #[tool(
         name = "workspace_status",
-        description = "Show modified partitions and delta summary for an opreker FUSE mountpoint",
+        description = "Show modified partitions and delta summary for an opreker FUSE mountpoint or unpacked workspace",
         annotations(read_only_hint = true, idempotent_hint = true)
     )]
     async fn workspace_status(&self, Parameters(p): Parameters<StatusParams>) -> CallToolResult {
         run_blocking("workspace_status", move || {
-            mount::run_status(&p.mountpoint)?;
-            Ok(json!({ "status": "ok", "mountpoint": p.mountpoint }))
+            if p.json {
+                repack::status_json(&p.mountpoint)
+            } else {
+                mount::run_status(&p.mountpoint)?;
+                Ok(json!({ "status": "ok", "mountpoint": p.mountpoint }))
+            }
+        })
+        .await
+    }
+
+    #[tool(
+        name = "project_init",
+        description = "Initialize a new opreker ROM project workspace (origin/, work/, out/, logs/)",
+        annotations(read_only_hint = false)
+    )]
+    async fn project_init(&self, Parameters(p): Parameters<ProjectInitParams>) -> CallToolResult {
+        if let Err(e) = self.require_write("project_init") {
+            return e;
+        }
+        run_blocking("project_init", move || {
+            let meta = workspace::init_project(
+                &p.name,
+                p.root.as_deref(),
+                p.rom_info,
+                p.super_size,
+                p.active_slot,
+            )?;
+            Ok(serde_json::to_value(meta)?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "project_list",
+        description = "List opreker project workspaces and recent workspace history",
+        annotations(read_only_hint = true, idempotent_hint = true)
+    )]
+    async fn project_list(&self, Parameters(p): Parameters<ProjectListParams>) -> CallToolResult {
+        run_blocking("project_list", move || {
+            let list = workspace::list_projects(p.root.as_deref())?;
+            Ok(serde_json::to_value(list)?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "project_open",
+        description = "Open an existing opreker project workspace and update recents",
+        annotations(read_only_hint = false)
+    )]
+    async fn project_open(&self, Parameters(p): Parameters<ProjectNameParams>) -> CallToolResult {
+        if let Err(e) = self.require_write("project_open") {
+            return e;
+        }
+        run_blocking("project_open", move || {
+            let meta = workspace::open_project(&p.name, p.root.as_deref())?;
+            Ok(serde_json::to_value(meta)?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "project_scan",
+        description = "Scan an opreker project's origin/, work/ (with status_json & format), and out/ directories",
+        annotations(read_only_hint = true, idempotent_hint = true)
+    )]
+    async fn project_scan(&self, Parameters(p): Parameters<ProjectNameParams>) -> CallToolResult {
+        run_blocking("project_scan", move || {
+            let scan = workspace::scan_project(&p.name, p.root.as_deref())?;
+            Ok(serde_json::to_value(scan)?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "project_delete",
+        description = "Delete an opreker project workspace directory and remove it from workspace recents",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
+    async fn project_delete(&self, Parameters(p): Parameters<ProjectNameParams>) -> CallToolResult {
+        if let Err(e) = self.require_write("project_delete") {
+            return e;
+        }
+        run_blocking("project_delete", move || {
+            workspace::delete_project(&p.name, p.root.as_deref())?;
+            Ok(json!({ "status": "deleted", "name": p.name }))
         })
         .await
     }

@@ -6,9 +6,11 @@ import {
   FileSearch,
   FolderArchive,
   FolderOpen,
+  FolderPlus,
   HardDrive,
   Info,
   Keyboard,
+  Layers,
   Moon,
   Package,
   PanelLeftClose,
@@ -24,6 +26,7 @@ import {
 import { CommandPalette, type PaletteAction } from "@/components/command-palette";
 import { OutputSidebar } from "@/components/output-sidebar";
 import { ProgressModal, type ProgressStats } from "@/components/progress-modal";
+import { WorkspaceView } from "@/components/workspace-view";
 import { listen } from "@tauri-apps/api/event";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -52,6 +55,18 @@ import {
 } from "@/components/ui/table";
 import { Tooltip } from "@/components/ui/tooltip";
 import {
+  deleteProject,
+  importToOrigin,
+  initProject,
+  listProjects,
+  openProject,
+  type OriginFile,
+  type ProjectScan,
+  type ProjectSummary,
+  scanProject,
+  type WorkTarget,
+} from "@/lib/project";
+import {
   type CommandOutput,
   isTauriRuntime,
   pickFile,
@@ -59,7 +74,7 @@ import {
 } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
 
-type SectionId = "inspect" | "unpack" | "patch" | "device" | "triage";
+type SectionId = "workspace" | "inspect" | "unpack" | "patch" | "device" | "triage";
 
 interface PendingConfirm {
   title: string;
@@ -78,37 +93,44 @@ const NAV_ITEMS: {
   description: string;
 }[] = [
   {
+    id: "workspace",
+    label: "Workspace",
+    shortcut: "1",
+    icon: Layers,
+    description: "Manage project workspaces, origin firmware, unpacked targets, and outputs",
+  },
+  {
     id: "inspect",
     label: "Inspect",
-    shortcut: "1",
+    shortcut: "2",
     icon: FileSearch,
     description: "Detect image formats, headers, partitions, and AVB metadata",
   },
   {
     id: "unpack",
     label: "Unpack & Repack",
-    shortcut: "2",
+    shortcut: "3",
     icon: FolderArchive,
     description: "Extract images and lossless-repack workspaces",
   },
   {
     id: "patch",
     label: "Patching",
-    shortcut: "3",
+    shortcut: "4",
     icon: Wrench,
     description: "Magisk, KernelSU, LK bootloader, fstab, SELinux, and ROM porting",
   },
   {
     id: "device",
     label: "Device",
-    shortcut: "4",
+    shortcut: "5",
     icon: Smartphone,
     description: "Pure-Rust ADB and Fastboot device controls",
   },
   {
     id: "triage",
     label: "Triage",
-    shortcut: "5",
+    shortcut: "6",
     icon: Activity,
     description: "Bootloop logcat, pstore, ELF dependencies, and DEX inspection",
   },
@@ -291,8 +313,13 @@ function parseTriageRows(
     });
 }
 
+function fileStem(fileName: string): string {
+  const withoutGz = fileName.replace(/\.(img|bin|zip|tar|gz|xz|zst|br|new\.dat)$/i, "");
+  return withoutGz || fileName;
+}
+
 export default function App() {
-  const [section, setSection] = useState<SectionId>("inspect");
+  const [section, setSection] = useState<SectionId>("workspace");
   const [dark, setDark] = useState(true);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => typeof window !== "undefined" && window.innerWidth < 820
@@ -308,6 +335,13 @@ export default function App() {
   // Dialog states
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [confirmState, setConfirmState] = useState<PendingConfirm | null>(null);
+  const [newProjectDialogOpen, setNewProjectDialogOpen] = useState(false);
+
+  // Project workspace state
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [activeProject, setActiveProject] = useState<ProjectScan | null>(null);
+  const [projectLoading, setProjectLoading] = useState(false);
+  const [projectError, setProjectError] = useState<string | null>(null);
 
   // Inspect state
   const [inspectPath, setInspectPath] = useState("");
@@ -342,6 +376,55 @@ export default function App() {
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
   }, [dark]);
+
+  function applyProjectPaths(scan: ProjectScan | null, force = false) {
+    if (!scan) return;
+    setUnpackOutDir((prev) => (force || !prev ? scan.work_dir : prev));
+    setRepackOut((prev) => (force || !prev ? scan.out_dir : prev));
+    if (scan.origin.length > 0) {
+      setInspectPath((prev) => (force || !prev ? scan.origin[0].path : prev));
+      setUnpackPath((prev) => (force || !prev ? scan.origin[0].path : prev));
+    }
+    if (scan.work.length > 0) {
+      setRepackDir((prev) => (force || !prev ? scan.work[0].path : prev));
+      setPatchTarget((prev) => (force || !prev ? scan.work[0].path : prev));
+    }
+    if (scan.logs_dir) {
+      setTriagePath((prev) => (force || !prev ? scan.logs_dir ?? "" : prev));
+    }
+  }
+
+  async function refreshProjects(targetName?: string, forceWire = false) {
+    if (!isTauriRuntime()) return;
+    setProjectLoading(true);
+    setProjectError(null);
+    try {
+      const listRes = await listProjects();
+      setProjects(listRes.projects);
+      const chosen =
+        targetName ??
+        activeProject?.name ??
+        listRes.last_project ??
+        listRes.projects[0]?.name;
+      if (chosen && listRes.projects.some((p) => p.name === chosen)) {
+        const scan = await scanProject(chosen);
+        setActiveProject(scan);
+        applyProjectPaths(scan, forceWire);
+      } else {
+        setActiveProject(null);
+      }
+    } catch (err) {
+      setProjectError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProjectLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void refreshProjects(undefined, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     const onResize = () => {
@@ -507,6 +590,133 @@ export default function App() {
   );
   const triageRows = useMemo(() => parseTriageRows(triageOutput), [triageOutput]);
 
+  async function handleSelectProject(name: string) {
+    setProjectLoading(true);
+    setProjectError(null);
+    try {
+      const scan = await openProject(name);
+      setActiveProject(scan);
+      applyProjectPaths(scan, true);
+    } catch (err) {
+      setProjectError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProjectLoading(false);
+    }
+  }
+
+  async function handleCreateProject(name: string) {
+    setProjectLoading(true);
+    setProjectError(null);
+    try {
+      const scan = await initProject(name);
+      const listRes = await listProjects();
+      setProjects(listRes.projects);
+      setActiveProject(scan);
+      applyProjectPaths(scan, true);
+    } catch (err) {
+      setProjectError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProjectLoading(false);
+    }
+  }
+
+  async function handleDeleteProject(name: string) {
+    setProjectLoading(true);
+    setProjectError(null);
+    try {
+      await deleteProject(name);
+      const listRes = await listProjects();
+      setProjects(listRes.projects);
+      const next = listRes.last_project ?? listRes.projects[0]?.name;
+      if (next) {
+        const scan = await scanProject(next);
+        setActiveProject(scan);
+        applyProjectPaths(scan, true);
+      } else {
+        setActiveProject(null);
+      }
+    } catch (err) {
+      setProjectError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProjectLoading(false);
+    }
+  }
+
+  async function handleImportFirmware(sourcePath: string) {
+    if (!activeProject) return;
+    setProjectLoading(true);
+    setProjectError(null);
+    try {
+      await importToOrigin(activeProject.origin_dir, sourcePath);
+      const scan = await scanProject(activeProject.name);
+      setActiveProject(scan);
+      applyProjectPaths(scan, false);
+    } catch (err) {
+      setProjectError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProjectLoading(false);
+    }
+  }
+
+  function handleInspectFromWorkspace(path: string) {
+    setInspectPath(path);
+    setSection("inspect");
+    void execute(
+      "inspect_image",
+      { path },
+      "Inspecting image…",
+      setInspectOutput
+    );
+  }
+
+  function handleUnpackFromWorkspace(file: OriginFile) {
+    if (!activeProject) return;
+    const outDir = `${activeProject.work_dir.replace(/[\\/]+$/, "")}/${fileStem(file.name)}`;
+    setUnpackPath(file.path);
+    setUnpackOutDir(outDir);
+    setSection("unpack");
+    void execute(
+      "unpack_image",
+      { path: file.path, outDir, noDeep },
+      `Unpacking ${file.name}…`,
+      () => {
+        void refreshProjects(activeProject.name, false);
+      }
+    );
+  }
+
+  function handleRepackFromWorkspace(target: WorkTarget) {
+    if (!activeProject) return;
+    const outPath = `${activeProject.out_dir.replace(/[\\/]+$/, "")}/${target.name}.img`;
+    setRepackDir(target.path);
+    setRepackOut(outPath);
+    setSection("unpack");
+    void execute(
+      "repack_workspace",
+      { dir: target.path, out: outPath, compression },
+      `Repacking ${target.name}…`,
+      () => {
+        void refreshProjects(activeProject.name, false);
+      }
+    );
+  }
+
+  function handlePatchFromWorkspace(target: WorkTarget) {
+    setPatchTarget(target.path);
+    setSection("patch");
+  }
+
+  function handleCheckStatusFromWorkspace(target: WorkTarget) {
+    setRepackDir(target.path);
+    setSection("unpack");
+    void execute(
+      "workspace_status",
+      { dir: target.path },
+      `Checking status of ${target.name}…`,
+      setStatusOutput
+    );
+  }
+
   const paletteActions = useMemo<PaletteAction[]>(() => {
     return [
       ...NAV_ITEMS.map((item) => ({
@@ -517,6 +727,28 @@ export default function App() {
         icon: item.icon,
         run: () => setSection(item.id),
       })),
+      {
+        id: "workspace-new-project",
+        group: "Workspace" as const,
+        label: "New Project",
+        hint: "Project",
+        icon: FolderPlus,
+        run: () => {
+          setSection("workspace");
+          setNewProjectDialogOpen(true);
+        },
+      },
+      {
+        id: "workspace-refresh",
+        group: "Workspace" as const,
+        label: "Refresh Active Project",
+        hint: activeProject?.name ?? "Scan",
+        icon: RefreshCw,
+        run: () => {
+          setSection("workspace");
+          void refreshProjects(activeProject?.name);
+        },
+      },
       {
         id: "scan-adb",
         group: "Device" as const,
@@ -586,7 +818,7 @@ export default function App() {
                 opreker
               </div>
               <div className="truncate text-[11px] text-muted-foreground">
-                Firmware Workbench
+                {activeProject ? activeProject.name : "Firmware Workbench"}
               </div>
             </div>
           )}
@@ -743,6 +975,28 @@ export default function App() {
         {/* Scrollable Workspace */}
         <main className="flex-1 overflow-y-auto p-4 sm:p-6">
           <div className="w-full space-y-6">
+            {section === "workspace" && (
+              <WorkspaceView
+                projects={projects}
+                activeProject={activeProject}
+                loading={projectLoading}
+                busy={busy}
+                error={projectError}
+                onSelectProject={handleSelectProject}
+                onCreateProject={handleCreateProject}
+                onDeleteProject={handleDeleteProject}
+                onRefresh={() => refreshProjects(activeProject?.name)}
+                onImportFirmware={handleImportFirmware}
+                onInspectFile={handleInspectFromWorkspace}
+                onUnpackOrigin={handleUnpackFromWorkspace}
+                onRepackWork={handleRepackFromWorkspace}
+                onPatchWork={handlePatchFromWorkspace}
+                onCheckStatus={handleCheckStatusFromWorkspace}
+                createDialogOpen={newProjectDialogOpen}
+                onCreateDialogOpenChange={setNewProjectDialogOpen}
+              />
+            )}
+
             {section === "inspect" && (
               <>
                 <Card>

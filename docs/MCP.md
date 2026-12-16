@@ -1,6 +1,6 @@
 # Agent-Native MCP Server (`opreker mcp`)
 
-`opreker` includes a built-in, full-feature **Model Context Protocol (MCP)** server over `stdio` powered by [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk), `schemars`, and `tokio`. It exposes all **48 `opreker` capabilities** as typed JSON-RPC tools with structured JSON outputs and safety guardrails.
+`opreker` includes a built-in, full-feature **Model Context Protocol (MCP)** server over `stdio` powered by [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk), `schemars`, and `tokio`. It exposes all **53 `opreker` capabilities** as typed JSON-RPC tools with structured JSON outputs and safety guardrails.
 
 ---
 
@@ -65,9 +65,9 @@ Every tool declares MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `i
 
 | Mode | Allowed Tools | Blocked Tools | Error Code |
 | --- | --- | --- | --- |
-| `--read-only` | `inspect_image`, `workspace_status`, `adb_devices`, `fastboot_devices`, `fastboot_getvar`, `mount_image` (`ro: true`), `lk_patch` (`dry_run: true` / `list: true`) | All file/image/device mutating tools | `READ_ONLY_MODE` |
-| Default (`opreker mcp`) | All local firmware, filesystem, archive, and patch tools + read-only device discovery + `adb_pull` | `fastboot_flash`, `fastboot_erase`, `fastboot_boot`, `fastboot_reboot`, `fastboot_set_active`, `fastboot_raw`, `adb_shell`, `adb_push`, `adb_install`, `adb_reboot` | `DEVICE_WRITE_DISABLED` |
-| `--allow-device-write` | All 48 tools | None | — |
+| `--read-only` | `inspect_image`, `workspace_status`, `project_list`, `project_scan`, `adb_devices`, `fastboot_devices`, `fastboot_getvar`, `mount_image` (`ro: true`), `lk_patch` (`dry_run: true` / `list: true`) | All file/image/device mutating tools | `READ_ONLY_MODE` |
+| Default (`opreker mcp`) | All local firmware, filesystem, archive, project, and patch tools + read-only device discovery + `adb_pull` | `fastboot_flash`, `fastboot_erase`, `fastboot_boot`, `fastboot_reboot`, `fastboot_set_active`, `fastboot_raw`, `adb_shell`, `adb_push`, `adb_install`, `adb_reboot` | `DEVICE_WRITE_DISABLED` |
+| `--allow-device-write` | All 53 tools | None | — |
 
 All tool errors return structured JSON in `structuredContent`:
 
@@ -81,13 +81,18 @@ All tool errors return structured JSON in `structuredContent`:
 
 ---
 
-## Complete Tool Reference (48 Tools)
+## Complete Tool Reference (53 Tools)
 
 ### Inspection & Workspace
 | Tool | Read-Only | Description |
 | --- | --- | --- |
 | `inspect_image` | Yes | Detect image format and return full structured metadata JSON (LP partitions, boot headers, AVB, ext4/f2fs/erofs, payload, vendor containers). |
-| `workspace_status` | Yes | Show modified partitions and delta summary for a FUSE mountpoint. |
+| `workspace_status` | Yes | Show modified partitions and delta summary for a FUSE mountpoint or unpacked workspace (supports `json: true` for structured `status_json`). |
+| `project_init` | No | Initialize a new ROM project workspace (`origin/`, `work/`, `out/`, `logs/`) and record it in `workspace.json`. |
+| `project_list` | Yes | List project workspaces and recent workspace history from `workspace.json`. |
+| `project_open` | No | Open an existing project workspace and update `updated_at` and recents. |
+| `project_scan` | Yes | Scan a project's `origin/`, `work/` (with `status_json` & detected format/baseline), and `out/` directories. |
+| `project_delete` | No | Delete a project workspace directory and remove it from `workspace.json` recents. |
 
 ### Extraction, Repacking, Dumping & Mounting
 | Tool | Read-Only | Description |

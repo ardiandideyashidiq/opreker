@@ -11,6 +11,13 @@ pub fn run() {
             commands::unpack_image,
             commands::repack_workspace,
             commands::workspace_status,
+            commands::workspace_status_json,
+            commands::project_list,
+            commands::project_init,
+            commands::project_open,
+            commands::project_scan,
+            commands::project_delete,
+            commands::import_to_origin,
             commands::list_devices,
             commands::triage_logcat,
         ])
