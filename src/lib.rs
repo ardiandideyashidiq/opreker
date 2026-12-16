@@ -14,7 +14,7 @@ pub(crate) use formats::{
     payload, ramdisk, rockchip, sdat, sparse, splash, unzip, vendor_fmt,
 };
 pub(crate) use fs::{erofs, erofs_build, ext4, ext4_build, f2fs, f2fs_build, romfs, squashfs};
-pub(crate) use patch::{fstab, kernelsu, lk, magisk, port, selinux};
+pub(crate) use patch::{binary, fstab, kernelsu, lk, magisk, port, selinux, vendor_port};
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
@@ -453,6 +453,69 @@ enum Commands {
         #[command(subcommand)]
         action: AdbCmd,
     },
+    /// Merge unpacked OPLUS my_* partitions (my_stock, my_product, etc.) into a target system/product directory
+    MergeOplus {
+        /// Root directory containing unpacked my_* partition directories
+        source: PathBuf,
+        /// Target directory to merge files and build.prop into
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Optional comma-separated list of my_* partition names (defaults to all standard my_* partitions)
+        #[arg(long)]
+        partitions: Option<String>,
+    },
+    /// Strip conflicting hardware-specific vendor props and disable problematic OPLUS XML features
+    CleanVendor {
+        /// Target unpacked partition directory
+        target: PathBuf,
+    },
+    /// Detect Android ROM flavor and version (ColorOS, OxygenOS, HyperOS, OneUI, Pixel, etc.) from build.prop
+    DetectRom {
+        /// Root directory of unpacked ROM / dump
+        dir: PathBuf,
+    },
+    /// Patch a binary file by hex pattern search-and-replace
+    HexPatch {
+        /// Target binary file
+        file: PathBuf,
+        /// Hex byte pattern to search for
+        #[arg(long)]
+        pattern: String,
+        /// Hex byte replacement (same length as pattern)
+        #[arg(long)]
+        replace: String,
+        /// Replace all occurrences instead of only the first
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        /// Dry run without modifying the file
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+    /// Stub an ARM64 ELF64 function symbol (ret, ret0, ret1) in pure Rust
+    ElfStub {
+        /// Target ELF64 binary (.so or executable)
+        file: PathBuf,
+        /// Symbol name (exact or substring match)
+        #[arg(long)]
+        symbol: String,
+        /// Stub kind: ret, ret0, or ret1 (default ret0)
+        #[arg(long, default_value = "ret0")]
+        stub: String,
+        /// Dry run without modifying the file
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+    /// Extract apex_payload.img from an Android .apex package (and optionally unpack its filesystem)
+    ExtractApex {
+        /// Input .apex file
+        apex: PathBuf,
+        /// Optional output directory
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Also unpack the inner apex_payload.img filesystem
+        #[arg(long, default_value_t = false)]
+        unpack: bool,
+    },
     /// Start an agent-native Model Context Protocol (MCP) server over stdio
     #[cfg(feature = "mcp")]
     Mcp {
@@ -858,6 +921,41 @@ pub fn run() -> Result<()> {
                 AdbCmd::Install { apk } => device::adb::run_adb_install(s, t, &apk),
                 AdbCmd::Reboot { target } => device::adb::run_adb_reboot(s, t, target.as_deref()),
             }
+        }
+        Commands::MergeOplus {
+            source,
+            out,
+            partitions,
+        } => {
+            let list: Option<Vec<String>> = partitions.map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            });
+            vendor_port::run_merge_oplus(&source, &out, list.as_deref()).map(|_| ())
+        }
+        Commands::CleanVendor { target } => vendor_port::run_clean_vendor(&target).map(|_| ()),
+        Commands::DetectRom { dir } => {
+            let id = vendor_port::detect_rom_identity(&dir);
+            println!("{}", serde_json::to_string_pretty(&id)?);
+            Ok(())
+        }
+        Commands::HexPatch {
+            file,
+            pattern,
+            replace,
+            all,
+            dry_run,
+        } => binary::run_hex_patch(&file, &pattern, &replace, all, dry_run).map(|_| ()),
+        Commands::ElfStub {
+            file,
+            symbol,
+            stub,
+            dry_run,
+        } => binary::run_elf_stub(&file, &symbol, &stub, dry_run).map(|_| ()),
+        Commands::ExtractApex { apex, out, unpack } => {
+            binary::run_extract_apex(&apex, out.as_deref(), unpack).map(|_| ())
         }
         #[cfg(feature = "mcp")]
         Commands::Mcp {

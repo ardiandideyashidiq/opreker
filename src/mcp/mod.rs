@@ -1,6 +1,6 @@
 use crate::{
-    cli, device, ext4_build, fstab, inspect, kernelsu, lk, magisk, merge, mount, payload, port,
-    repack, sdat, selinux, sparse, unzip,
+    binary, cli, device, ext4_build, fstab, inspect, kernelsu, lk, magisk, merge, mount, payload,
+    port, repack, sdat, selinux, sparse, unzip, vendor_port,
 };
 use anyhow::Result;
 use rmcp::{
@@ -549,6 +549,73 @@ struct AdbRebootParams {
     tcp: Option<String>,
     /// Optional reboot target (system, bootloader, recovery, fastboot, sideload)
     target: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct MergeOplusParams {
+    /// Root directory containing unpacked my_* partition directories
+    source: PathBuf,
+    /// Target directory to merge files and build.prop into
+    out: PathBuf,
+    /// Optional list of my_* partition names
+    partitions: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct CleanVendorParams {
+    /// Target unpacked partition directory
+    target: PathBuf,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct DetectRomParams {
+    /// Root directory of unpacked ROM / dump
+    dir: PathBuf,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct HexPatchParams {
+    /// Target binary file
+    file: PathBuf,
+    /// Hex byte pattern to search for
+    pattern: String,
+    /// Hex byte replacement (same length as pattern)
+    replace: String,
+    /// Replace all occurrences instead of only the first
+    #[serde(default)]
+    all: bool,
+    /// Dry run without modifying the file
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ElfStubParams {
+    /// Target ELF64 binary (.so or executable)
+    file: PathBuf,
+    /// Symbol name (exact or substring match)
+    symbol: String,
+    /// Stub kind: ret, ret0, or ret1 (default ret0)
+    #[serde(default = "default_ret0")]
+    stub: String,
+    /// Dry run without modifying the file
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ExtractApexParams {
+    /// Input .apex file
+    apex: PathBuf,
+    /// Optional output directory
+    out: Option<PathBuf>,
+    /// Also unpack the inner apex_payload.img filesystem
+    #[serde(default)]
+    unpack: bool,
+}
+
+fn default_ret0() -> String {
+    "ret0".to_string()
 }
 
 fn default_true() -> bool {
@@ -1202,6 +1269,103 @@ impl OprekerMcpServer {
                 anyhow::bail!("specify base_boot & port_boot and/or base_dir & port_dir");
             }
             Ok(json!({ "status": "ok" }))
+        })
+        .await
+    }
+
+    #[tool(
+        name = "merge_oplus",
+        description = "Merge unpacked OPLUS my_* partitions (my_stock, my_product, my_region, etc.) into a target system/product directory",
+        annotations(read_only_hint = false)
+    )]
+    async fn merge_oplus(&self, Parameters(p): Parameters<MergeOplusParams>) -> CallToolResult {
+        if let Err(e) = self.require_write("merge_oplus") {
+            return e;
+        }
+        run_blocking("merge_oplus", move || {
+            let r = vendor_port::run_merge_oplus(&p.source, &p.out, p.partitions.as_deref())?;
+            Ok(serde_json::to_value(r)?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "clean_vendor",
+        description = "Strip conflicting hardware-specific vendor props and disable problematic OPLUS XML features",
+        annotations(read_only_hint = false)
+    )]
+    async fn clean_vendor(&self, Parameters(p): Parameters<CleanVendorParams>) -> CallToolResult {
+        if let Err(e) = self.require_write("clean_vendor") {
+            return e;
+        }
+        run_blocking("clean_vendor", move || {
+            let r = vendor_port::run_clean_vendor(&p.target)?;
+            Ok(serde_json::to_value(r)?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "detect_rom",
+        description = "Detect Android ROM flavor and version (ColorOS, OxygenOS, RealmeUI, HyperOS, MIUI, OneUI, Pixel, EMUI, NothingOS, ZUI, MyOS) from build.prop",
+        annotations(read_only_hint = true, idempotent_hint = true)
+    )]
+    async fn detect_rom(&self, Parameters(p): Parameters<DetectRomParams>) -> CallToolResult {
+        run_blocking("detect_rom", move || {
+            let id = vendor_port::detect_rom_identity(&p.dir);
+            Ok(serde_json::to_value(id)?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "hex_patch",
+        description = "Patch a binary file by hex byte pattern search-and-replace",
+        annotations(read_only_hint = false)
+    )]
+    async fn hex_patch(&self, Parameters(p): Parameters<HexPatchParams>) -> CallToolResult {
+        if !p.dry_run
+            && let Err(e) = self.require_write("hex_patch")
+        {
+            return e;
+        }
+        run_blocking("hex_patch", move || {
+            let r = binary::run_hex_patch(&p.file, &p.pattern, &p.replace, p.all, p.dry_run)?;
+            Ok(serde_json::to_value(r)?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "elf_stub",
+        description = "Stub an ARM64 ELF64 function symbol (ret, ret0, ret1) in pure Rust",
+        annotations(read_only_hint = false)
+    )]
+    async fn elf_stub(&self, Parameters(p): Parameters<ElfStubParams>) -> CallToolResult {
+        if !p.dry_run
+            && let Err(e) = self.require_write("elf_stub")
+        {
+            return e;
+        }
+        run_blocking("elf_stub", move || {
+            let r = binary::run_elf_stub(&p.file, &p.symbol, &p.stub, p.dry_run)?;
+            Ok(serde_json::to_value(r)?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "extract_apex",
+        description = "Extract apex_payload.img from an Android .apex package and optionally unpack its filesystem",
+        annotations(read_only_hint = false)
+    )]
+    async fn extract_apex(&self, Parameters(p): Parameters<ExtractApexParams>) -> CallToolResult {
+        if let Err(e) = self.require_write("extract_apex") {
+            return e;
+        }
+        run_blocking("extract_apex", move || {
+            let r = binary::run_extract_apex(&p.apex, p.out.as_deref(), p.unpack)?;
+            Ok(serde_json::to_value(r)?)
         })
         .await
     }
