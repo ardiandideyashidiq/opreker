@@ -410,15 +410,18 @@ fn apply_operation(
             let written = match ty {
                 Type::Replace => copy_reader_to_sink(reader, &mut sink)?,
                 Type::ReplaceBz => {
-                    let decoder = bzip2::read::BzDecoder::new(reader);
+                    let buffered = io::BufReader::with_capacity(64 * 1024, reader);
+                    let decoder = bzip2::read::BzDecoder::new(buffered);
                     copy_reader_to_sink(decoder, &mut sink)?
                 }
                 Type::ReplaceXz => {
-                    let decoder = lzma_rust2::XzReader::new(reader, false);
+                    let buffered = io::BufReader::with_capacity(64 * 1024, reader);
+                    let decoder = lzma_rust2::XzReader::new(buffered, false);
                     copy_reader_to_sink(decoder, &mut sink)?
                 }
                 Type::Zstd => {
-                    let decoder = zstd::stream::read::Decoder::new(reader)
+                    let buffered = io::BufReader::with_capacity(64 * 1024, reader);
+                    let decoder = zstd::stream::read::Decoder::new(buffered)
                         .context("failed to initialize zstd decoder")?;
                     copy_reader_to_sink(decoder, &mut sink)?
                 }
