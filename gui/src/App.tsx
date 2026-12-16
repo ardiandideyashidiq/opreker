@@ -895,7 +895,7 @@ export default function App() {
                   "flex h-11 w-full items-center rounded-lg text-sm font-medium transition-colors duration-150 cursor-pointer",
                   sidebarCollapsed
                     ? "justify-center px-0"
-                    : "justify-between px-3.5 py-2.5",
+                    : "justify-start px-3.5 py-2.5",
                   active
                     ? "bg-sidebar-accent text-sidebar-accent-foreground"
                     : "text-muted-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-foreground"
@@ -905,11 +905,6 @@ export default function App() {
                   <Icon className="h-[18px] w-[18px] shrink-0" />
                   {!sidebarCollapsed && <span>{item.label}</span>}
                 </span>
-                {!sidebarCollapsed && (
-                  <kbd className="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                    {item.shortcut}
-                  </kbd>
-                )}
               </button>
             );
             return sidebarCollapsed ? (
