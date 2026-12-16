@@ -1,0 +1,154 @@
+# Agent-Native MCP Server (`opreker mcp`)
+
+`opreker` includes a built-in, full-feature **Model Context Protocol (MCP)** server over `stdio` powered by [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk), `schemars`, and `tokio`. It exposes all **36 `opreker` capabilities** as typed JSON-RPC tools with structured JSON outputs and safety guardrails.
+
+---
+
+## Quick Start
+
+```bash
+# Default: local firmware/image tools enabled, device-mutating ADB/Fastboot tools blocked
+opreker mcp
+
+# Read-only mode: only inspection and device discovery tools are allowed
+opreker mcp --read-only
+
+# Full device control: enables fastboot flash/erase/boot/reboot & adb shell/push/install/reboot
+opreker mcp --allow-device-write
+```
+
+> **Note**: In `opreker mcp` mode, all `tracing` logs are routed exclusively to `stderr` so `stdout` carries pure JSON-RPC frames.
+
+### Building Without MCP
+
+The MCP server is enabled by default via the `mcp` Cargo feature. To build a smaller CLI-only binary without `rmcp`/`tokio`:
+
+```bash
+cargo build --release --no-default-features
+```
+
+---
+
+## MCP Client Configuration
+
+Add `opreker` to your MCP client configuration (Claude Desktop, Cursor, Antigravity, etc.):
+
+```json
+{
+  "mcpServers": {
+    "opreker": {
+      "command": "/path/to/opreker",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+For read-only firmware auditing:
+
+```json
+{
+  "mcpServers": {
+    "opreker-readonly": {
+      "command": "/path/to/opreker",
+      "args": ["mcp", "--read-only"]
+    }
+  }
+}
+```
+
+---
+
+## Safety Guardrails & Error Codes
+
+Every tool declares MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`) and enforces runtime policy checks:
+
+| Mode | Allowed Tools | Blocked Tools | Error Code |
+| --- | --- | --- | --- |
+| `--read-only` | `inspect_image`, `workspace_status`, `adb_devices`, `fastboot_devices`, `fastboot_getvar`, `mount_image` (`ro: true`), `lk_patch` (`dry_run: true` / `list: true`) | All file/image/device mutating tools | `READ_ONLY_MODE` |
+| Default (`opreker mcp`) | All local firmware, filesystem, archive, and patch tools + read-only device discovery + `adb_pull` | `fastboot_flash`, `fastboot_erase`, `fastboot_boot`, `fastboot_reboot`, `fastboot_set_active`, `fastboot_raw`, `adb_shell`, `adb_push`, `adb_install`, `adb_reboot` | `DEVICE_WRITE_DISABLED` |
+| `--allow-device-write` | All 36 tools | None | — |
+
+All tool errors return structured JSON in `structuredContent`:
+
+```json
+{
+  "code": "EXECUTION_ERROR",
+  "tool": "inspect_image",
+  "message": "failed to open /path/to/missing.img: No such file or directory"
+}
+```
+
+---
+
+## Complete Tool Reference (36 Tools)
+
+### Inspection & Workspace
+| Tool | Read-Only | Description |
+| --- | --- | --- |
+| `inspect_image` | Yes | Detect image format and return full structured metadata JSON (LP partitions, boot headers, AVB, ext4/f2fs/erofs, payload, vendor containers). |
+| `workspace_status` | Yes | Show modified partitions and delta summary for a FUSE mountpoint. |
+
+### Extraction, Repacking, Dumping & Mounting
+| Tool | Read-Only | Description |
+| --- | --- | --- |
+| `unpack_image` | No | Unpack any supported firmware, filesystem, or bootloader image (auto-extracts boot ramdisk cpio, DTBs, `ikconfig`, and `avb.txt` when `deep: true`). |
+| `repack_image` | No | Lossless repack of an unpacked directory or FUSE mountpoint back into an image. |
+| `dump_firmware` | No | One-shot dump pipeline (`archive -> sdat/payload/super -> partitions + device_info.json + all_files.txt`). |
+| `unzip_archive` | No | Extract `.zip`, `.tar`, `.tar.gz`, `.tar.md5`, `.7z`, and `.ozip` archives. |
+| `mount_image` | Conditional | Mount `super.img` or EROFS via FUSE with CoW delta overlay (`ro: true` allowed in `--read-only`). |
+| `umount_image` | No | Unmount an `opreker` FUSE mountpoint (optionally `discard: true` to remove delta state). |
+
+### Filesystem, Sparse, OTA & Super Utilities
+| Tool | Read-Only | Description |
+| --- | --- | --- |
+| `convert_fs` | No | Convert a partition image between `erofs`, `ext4`, and `f2fs` in pure Rust. |
+| `resize_ext4` | No | Resize an Ext4 image (`size_mb` optional for auto-fit). |
+| `trim_raw` | No | Trim trailing zero blocks from a raw image. |
+| `simg2img` | No | Convert Android sparse image to raw image. |
+| `img2simg` | No | Convert raw image to Android sparse image. |
+| `split_sparse` | No | Split an image into size-capped Android sparse chunks. |
+| `sdat2img` | No | Reconstruct raw partition image from `transfer.list` + `*.new.dat(.br|.xz)`. |
+| `img2sdat` | No | Pack raw/sparse image into `transfer.list` + `*.new.dat(.br)`. |
+| `merge_super` | No | Merge split `super*.img` chunks into a single `super.img`. |
+| `merge_qcom` | No | Merge Qualcomm `rawprogram*.xml` partition chunks. |
+| `pack_payload` | No | Pack partition `.img` files into an Android OTA `payload.bin` (`CrAU` v2). |
+
+### ROM & Bootloader Patching
+| Tool | Read-Only | Description |
+| --- | --- | --- |
+| `patch_fstab` | No | Remove AVB (`avb`, `avb_keys`, `verify`) and/or encryption (`fileencryption`, `forceencrypt`, etc.) flags from fstab files. |
+| `patch_contexts` | No | Auto-generate missing `file_contexts` and `fs_config` entries for an unpacked partition. |
+| `selinux_audit` | No | Parse `audit.log` / `dmesg` AVC denials and generate SELinux `.te`/`.cil` allow rules. |
+| `te2cil` | No | Convert SELinux `.te` rules to `.cil`. |
+| `magisk_patch` | No | Patch `boot.img` or `init_boot.img` with Magisk in pure Rust. |
+| `ksu_patch` | No | Patch `boot.img` or `init_boot.img` with KernelSU LKM in pure Rust. |
+| `lk_patch` | Conditional | Inspect, analyze security policies, or patch MediaTek `lk.img` (`dry_run`/`list` allowed in `--read-only`). |
+| `port_rom` | No | Automated boot image porting and/or system directory overlay + `build.prop` sync. |
+
+### Pure-Rust Fastboot & ADB
+| Tool | Policy | Description |
+| --- | --- | --- |
+| `fastboot_devices` | Read-only | List connected Fastboot USB devices (`nusb`). |
+| `fastboot_getvar` | Read-only | Query a bootloader variable (`all`, `product`, `current-slot`, `unlocked`, etc.). |
+| `fastboot_flash` | `--allow-device-write` | Flash an image to a partition. |
+| `fastboot_erase` | `--allow-device-write` | Erase a partition. |
+| `fastboot_boot` | `--allow-device-write` | Temporarily boot a `boot.img` without flashing. |
+| `fastboot_reboot` | `--allow-device-write` | Reboot device (`bootloader`, `fastboot`, `recovery`, or normal). |
+| `fastboot_set_active` | `--allow-device-write` | Switch active A/B slot (`a` or `b`). |
+| `fastboot_raw` | `--allow-device-write` | Send a raw fastboot command (including `oem ...` and `flashing ...`). |
+| `adb_devices` | Read-only | List connected ADB devices. |
+| `adb_pull` | Write (local) | Pull a remote file from the device to a local path. |
+| `adb_shell` | `--allow-device-write` | Execute a shell command on the device. |
+| `adb_push` | `--allow-device-write` | Push a local file to the device. |
+| `adb_install` | `--allow-device-write` | Install an APK on the device. |
+| `adb_reboot` | `--allow-device-write` | Reboot device (`system`, `bootloader`, `recovery`, `fastboot`, `sideload`). |
+
+---
+
+## Recommended Agent Workflow
+
+1. **Always start with `inspect_image`** to detect the exact container/filesystem type before unpacking.
+2. **Unpack or dump**: use `unpack_image` for single images/partitions or `dump_firmware` for full OTA/vendor packages.
+3. **Modify / Patch**: apply `patch_fstab`, `patch_contexts`, `magisk_patch`, `ksu_patch`, `lk_patch`, or edit extracted files directly.
+4. **Repack losslessly**: call `repack_image` — unchanged partitions pass through byte-for-byte identically via `config/baseline.json`.
