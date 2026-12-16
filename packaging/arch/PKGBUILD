@@ -1,0 +1,63 @@
+# Maintainer: opreker maintainers
+pkgname=opreker
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Pure-Rust Android firmware, filesystem, bootloader, and device workbench (CLI + Tauri GUI)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/opreker/opreker"
+license=('MIT')
+depends=(
+  'webkit2gtk-4.1'
+  'gtk3'
+  'libayatana-appindicator'
+  'fuse3'
+)
+makedepends=(
+  'rust'
+  'cargo'
+  'bun'
+)
+options=('!lto')
+
+build() {
+  local root_dir="${startdir}/../.."
+
+  # 1. Build pure-Rust CLI binaries (opreker, opr)
+  cd "${root_dir}"
+  cargo build --release --locked
+
+  # 2. Build frontend bundle with Bun
+  cd "${root_dir}/gui"
+  bun install --frozen-lockfile
+  bun run build
+
+  # 3. Build Tauri v2 desktop binary (no AppImage)
+  cd "${root_dir}/gui/src-tauri"
+  cargo build --release
+}
+
+package() {
+  local root_dir="${startdir}/../.."
+
+  # CLI binaries
+  install -Dm755 "${root_dir}/target/release/opreker" "${pkgdir}/usr/bin/opreker"
+  install -Dm755 "${root_dir}/target/release/opr" "${pkgdir}/usr/bin/opr"
+
+  # Tauri desktop binary
+  install -Dm755 "${root_dir}/gui/src-tauri/target/release/opreker-gui" "${pkgdir}/usr/bin/opreker-gui"
+
+  # Icon & desktop entry
+  install -Dm644 "${root_dir}/gui/src-tauri/icons/icon.png" \
+    "${pkgdir}/usr/share/icons/hicolor/128x128/apps/opreker.png"
+
+  install -Dm644 /dev/stdin "${pkgdir}/usr/share/applications/opreker.desktop" <<'EOF'
+[Desktop Entry]
+Name=opreker
+Comment=Pure-Rust Android Firmware & Device Workbench
+Exec=opreker-gui
+Icon=opreker
+Terminal=false
+Type=Application
+Categories=Development;Utility;
+EOF
+}
