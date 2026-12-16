@@ -18,6 +18,9 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+permissions:
+  contents: write
+
 jobs:
   prepare:
     name: Prepare Release Metadata
@@ -27,7 +30,10 @@ jobs:
       release_name: ${{ steps.meta.outputs.release_name }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
+      - uses: actions/checkout@v4
       - id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [[ "${{ github.ref_type }}" == "tag" ]]; then
             TAG="${{ github.ref_name }}"
@@ -42,6 +48,13 @@ jobs:
             TAG="nightly-${TS}"
             NAME="opreker Nightly (${TS} UTC)"
             PRE="true"
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            PRE_FLAG=""
+            if [[ "$PRE" == "true" ]]; then
+              PRE_FLAG="--prerelease"
+            fi
+            gh release create "$TAG" --title "$NAME" --notes "Automated multi-platform build (CLI + Tauri v2 desktop bundles) for \`${{ github.sha }}\`." --target "${{ github.sha }}" $PRE_FLAG
           fi
           echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
           echo "release_name=${NAME}" >> "$GITHUB_OUTPUT"
