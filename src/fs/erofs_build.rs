@@ -284,15 +284,17 @@ fn try_compress_lz4_file(
         let max_blocks = rem.div_ceil(EROFS_BLKSIZE).min(8);
 
         let mut chosen: Option<(usize, usize)> = None;
-        // Adaptive greedy pcluster sizing: probe 2 blocks first; only try 4/8 when
-        // 2 blocks compresses well (< 2 KiB), and fall back to 1 block if 2 blocks
-        // doesn't fit in 4 KiB.
+        let mut best_buf = [0u8; EROFS_BLKSIZE];
+        // Adaptive greedy pcluster sizing: probe 2 blocks first (1->1 saves 0 blocks);
+        // only try 4/8 when 2 blocks compresses below 2 KiB. Keep best_buf so failed
+        // upgrades never re-compress.
         if max_blocks >= 2 {
             let end2 = (start + 2 * EROFS_BLKSIZE).min(data.len());
             if let Ok(c2) = lz4_flex::block::compress_into(&data[start..end2], comp_scratch)
                 && c2 < EROFS_BLKSIZE
                 && c2 > 0
             {
+                best_buf[..c2].copy_from_slice(&comp_scratch[..c2]);
                 chosen = Some((2, c2));
                 if c2 < EROFS_BLKSIZE / 2 && max_blocks >= 4 {
                     let end4 = (start + 4 * EROFS_BLKSIZE).min(data.len());
@@ -300,6 +302,7 @@ fn try_compress_lz4_file(
                         && c4 < EROFS_BLKSIZE
                         && c4 > 0
                     {
+                        best_buf[..c4].copy_from_slice(&comp_scratch[..c4]);
                         chosen = Some((4, c4));
                         if c4 < EROFS_BLKSIZE / 2 && max_blocks >= 8 {
                             let end8 = (start + 8 * EROFS_BLKSIZE).min(data.len());
@@ -308,25 +311,12 @@ fn try_compress_lz4_file(
                                 && c8 < EROFS_BLKSIZE
                                 && c8 > 0
                             {
+                                best_buf[..c8].copy_from_slice(&comp_scratch[..c8]);
                                 chosen = Some((8, c8));
-                            } else {
-                                let _ =
-                                    lz4_flex::block::compress_into(&data[start..end4], comp_scratch);
                             }
                         }
-                    } else {
-                        let _ = lz4_flex::block::compress_into(&data[start..end2], comp_scratch);
                     }
                 }
-            }
-        }
-        if chosen.is_none() {
-            let end1 = (start + EROFS_BLKSIZE).min(data.len());
-            if let Ok(c1) = lz4_flex::block::compress_into(&data[start..end1], comp_scratch)
-                && c1 < EROFS_BLKSIZE
-                && c1 > 0
-            {
-                chosen = Some((1, c1));
             }
         }
 
@@ -339,8 +329,7 @@ fn try_compress_lz4_file(
         arena.resize(blk_off + EROFS_BLKSIZE, 0);
         if let Some((k, comp_len)) = chosen {
             let pad = EROFS_BLKSIZE - comp_len;
-            arena[blk_off + pad..blk_off + EROFS_BLKSIZE]
-                .copy_from_slice(&comp_scratch[..comp_len]);
+            arena[blk_off + pad..blk_off + EROFS_BLKSIZE].copy_from_slice(&best_buf[..comp_len]);
             pclusters.push(PclusterMeta {
                 lcn_start: lcn,
                 lcn_count: k,
