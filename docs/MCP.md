@@ -1,6 +1,6 @@
 # Agent-Native MCP Server (`opreker mcp`)
 
-`opreker` includes a built-in, full-feature **Model Context Protocol (MCP)** server over `stdio` powered by [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk), `schemars`, and `tokio`. It exposes all **36 `opreker` capabilities** as typed JSON-RPC tools with structured JSON outputs and safety guardrails.
+`opreker` includes a built-in, full-feature **Model Context Protocol (MCP)** server over `stdio` powered by [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk), `schemars`, and `tokio`. It exposes all **48 `opreker` capabilities** as typed JSON-RPC tools with structured JSON outputs and safety guardrails.
 
 ---
 
@@ -67,7 +67,7 @@ Every tool declares MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `i
 | --- | --- | --- | --- |
 | `--read-only` | `inspect_image`, `workspace_status`, `adb_devices`, `fastboot_devices`, `fastboot_getvar`, `mount_image` (`ro: true`), `lk_patch` (`dry_run: true` / `list: true`) | All file/image/device mutating tools | `READ_ONLY_MODE` |
 | Default (`opreker mcp`) | All local firmware, filesystem, archive, and patch tools + read-only device discovery + `adb_pull` | `fastboot_flash`, `fastboot_erase`, `fastboot_boot`, `fastboot_reboot`, `fastboot_set_active`, `fastboot_raw`, `adb_shell`, `adb_push`, `adb_install`, `adb_reboot` | `DEVICE_WRITE_DISABLED` |
-| `--allow-device-write` | All 36 tools | None | — |
+| `--allow-device-write` | All 48 tools | None | — |
 
 All tool errors return structured JSON in `structuredContent`:
 
@@ -81,7 +81,7 @@ All tool errors return structured JSON in `structuredContent`:
 
 ---
 
-## Complete Tool Reference (36 Tools)
+## Complete Tool Reference (48 Tools)
 
 ### Inspection & Workspace
 | Tool | Read-Only | Description |
@@ -125,6 +125,22 @@ All tool errors return structured JSON in `structuredContent`:
 | `ksu_patch` | No | Patch `boot.img` or `init_boot.img` with KernelSU LKM in pure Rust. |
 | `lk_patch` | Conditional | Inspect, analyze security policies, or patch MediaTek `lk.img` (`dry_run`/`list` allowed in `--read-only`). |
 | `port_rom` | No | Automated boot image porting and/or system directory overlay + `build.prop` sync. |
+| `merge_oplus` | No | Merge unpacked OPLUS `my_*` partitions (`my_stock`, `my_product`, etc.) into a target directory with deduplicated `build.prop`. |
+| `clean_vendor` | No | Strip conflicting hardware-specific vendor props and disable problematic OPLUS XML features. |
+| `detect_rom` | Yes | Auto-detect ROM flavor & version (ColorOS, OxygenOS, RealmeUI, HyperOS, MIUI, OneUI, Pixel, EMUI, NothingOS, ZUI, MyOS) from `build.prop`. |
+| `hex_patch` | Conditional | Patch any binary by hex byte pattern search-and-replace (`dry_run: true` allowed in `--read-only`). |
+| `elf_stub` | Conditional | Pure-Rust ARM64 ELF64 symbol stubber (`ret`, `ret0`, `ret1`; `dry_run: true` allowed in `--read-only`). |
+| `extract_apex` | No | Extract `apex_payload.img` from an Android `.apex` package (and optionally unpack its inner filesystem). |
+
+### Debugging, Triage, DEX & AVB
+| Tool | Read-Only | Description |
+| --- | --- | --- |
+| `check_deps` | Yes | Pure-Rust ELF64 `PT_DYNAMIC`/`DT_NEEDED` scanner reporting missing `.so` shared libraries across unpacked partitions. |
+| `triage_logcat` | Yes | Analyze Android `logcat` dumps for `FATAL EXCEPTION`, native crashes, linker errors, AVC denials, and top error tags. |
+| `triage_pstore` | Yes | Analyze Linux `pstore` / `console-ramoops` for kernel panics, oopses/BUGs, watchdogs, and call traces. |
+| `inspect_dex` | Yes | Pure-Rust `.dex`/`.jar`/`.apk` inspector (headers, counts, and class name filtering). |
+| `avb_make_vbmeta` | No | Generate a pure-Rust AVB0 `vbmeta.img` (with optional `disable_verity` / `disable_verification`). |
+| `avb_add_hash_footer` | No | Append an AVB0 SHA-256 hash descriptor and 64-byte `AVBf` footer to an Android image. |
 
 ### Pure-Rust Fastboot & ADB
 | Tool | Policy | Description |
