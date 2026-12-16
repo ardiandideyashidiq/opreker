@@ -2,10 +2,17 @@ mod commands;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    use tauri::Manager;
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             commands::init_tracing(app.handle().clone());
+            if let (Some(win), Some(icon)) = (
+                app.get_webview_window("main"),
+                app.default_window_icon().cloned(),
+            ) {
+                let _ = win.set_icon(icon);
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

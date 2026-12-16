@@ -38,10 +38,16 @@
     ],
     "linux": {
       "deb": {
-        "desktopTemplate": "opreker.desktop"
+        "desktopTemplate": "opreker.desktop",
+        "files": {
+          "/usr/share/applications/opreker-gui.desktop": "opreker.desktop"
+        }
       },
       "rpm": {
-        "desktopTemplate": "opreker.desktop"
+        "desktopTemplate": "opreker.desktop",
+        "files": {
+          "/usr/share/applications/opreker-gui.desktop": "opreker.desktop"
+        }
       }
     }
   }
