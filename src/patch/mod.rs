@@ -4,5 +4,6 @@ pub mod kernelsu;
 pub mod lk;
 pub mod magisk;
 pub mod port;
+pub mod port_fixes;
 pub mod selinux;
 pub mod vendor_port;

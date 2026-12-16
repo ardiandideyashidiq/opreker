@@ -481,6 +481,229 @@ pub fn run_trim_raw(image: &Path, align: u64) -> Result<(u64, u64)> {
     Ok((orig_size, new_size))
 }
 
+const TRANSSION_PARTITIONS: &[&str] = &[
+    "tr_carrier",
+    "tr_company",
+    "tr_mi",
+    "tr_preload",
+    "tr_product",
+    "tr_region",
+    "tr_theme",
+];
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MergeTranssionReport {
+    pub target: PathBuf,
+    pub merged_partitions: Vec<String>,
+    pub files_copied: usize,
+    pub imports_added: usize,
+    pub fs_config_merged: usize,
+    pub file_contexts_merged: usize,
+}
+
+fn copy_tree_recursive(src: &Path, dst: &Path) -> Result<usize> {
+    fs::create_dir_all(dst)?;
+    let mut copied = 0usize;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            let link_target = fs::read_link(&path)?;
+            let _ = fs::remove_file(&target);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&link_target, &target)?;
+            copied += 1;
+        } else if meta.is_dir() {
+            copied += copy_tree_recursive(&path, &target)?;
+        } else if meta.is_file() {
+            fs::copy(&path, &target)?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+fn append_unique_line(file_path: &Path, line: &str) -> Result<bool> {
+    let existing = if file_path.is_file() {
+        fs::read_to_string(file_path)?
+    } else {
+        String::new()
+    };
+    if existing.lines().any(|l| l.trim() == line.trim()) {
+        return Ok(false);
+    }
+    if let Some(parent) = file_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut out = existing;
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(line);
+    out.push('\n');
+    fs::write(file_path, out)?;
+    Ok(true)
+}
+
+fn merge_config_lines(
+    src_files: &[PathBuf],
+    dst_file: &Path,
+    part: &str,
+    is_file_contexts: bool,
+) -> Result<usize> {
+    let mut existing_lines: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out = if dst_file.is_file() {
+        let s = fs::read_to_string(dst_file)?;
+        for l in s.lines() {
+            let t = l.trim();
+            if !t.is_empty() {
+                existing_lines.insert(t.to_string());
+            }
+        }
+        s
+    } else {
+        String::new()
+    };
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+
+    let mut added = 0usize;
+    for src in src_files {
+        if !src.is_file() {
+            continue;
+        }
+        let content = fs::read_to_string(src)?;
+        for raw in content.lines() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let normalized = if is_file_contexts {
+                if trimmed.starts_with(&format!("/{part}/"))
+                    || trimmed == format!("/{part}")
+                    || !trimmed.starts_with('/')
+                {
+                    trimmed.to_string()
+                } else {
+                    format!("/{part}{trimmed}")
+                }
+            } else if trimmed.starts_with(&format!("{part}/")) || trimmed.starts_with('/') {
+                trimmed.to_string()
+            } else {
+                format!("{part}/{trimmed}")
+            };
+
+            if existing_lines.insert(normalized.clone()) {
+                out.push_str(&normalized);
+                out.push('\n');
+                added += 1;
+            }
+        }
+    }
+
+    if added > 0 {
+        if let Some(parent) = dst_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(dst_file, out)?;
+    }
+    Ok(added)
+}
+
+/// Merge Transsion `tr_*` partitions (`tr_carrier`, `tr_company`, `tr_mi`, `tr_preload`,
+/// `tr_product`, `tr_region`, `tr_theme`) into `system/`, append `import /tr_<name>/etc/build.prop`
+/// to `system/system/build.prop` (or `system/build.prop`), and merge `fs_config` / `file_contexts`.
+pub fn merge_transsion(dir: &Path) -> Result<MergeTranssionReport> {
+    if !dir.is_dir() {
+        bail!("target {} is not a directory", dir.display());
+    }
+    let system_dir = dir.join("system");
+    fs::create_dir_all(&system_dir)?;
+
+    let build_prop_target = if system_dir.join("system").join("build.prop").is_file()
+        || system_dir.join("system").is_dir()
+    {
+        system_dir.join("system").join("build.prop")
+    } else {
+        system_dir.join("build.prop")
+    };
+
+    let config_dir = dir.join("config");
+    let dst_fs_config = config_dir.join("system_fs_config");
+    let dst_file_contexts = config_dir.join("system_file_contexts");
+
+    let mut merged_partitions = Vec::new();
+    let mut files_copied = 0usize;
+    let mut imports_added = 0usize;
+    let mut fs_config_merged = 0usize;
+    let mut file_contexts_merged = 0usize;
+
+    for &part in TRANSSION_PARTITIONS {
+        let candidate = dir.join(part);
+        let src_part = if candidate.join(part).is_dir() {
+            candidate.join(part)
+        } else if candidate.is_dir() {
+            candidate
+        } else {
+            continue;
+        };
+
+        let dst_part = system_dir.join(part);
+        let copied = copy_tree_recursive(&src_part, &dst_part)?;
+        files_copied += copied;
+
+        let import_line = format!("import /{part}/etc/build.prop");
+        if append_unique_line(&build_prop_target, &import_line)? {
+            imports_added += 1;
+        }
+
+        fs_config_merged += merge_config_lines(
+            &[
+                config_dir.join(format!("{part}_fs_config")),
+                src_part.join("fs_config"),
+            ],
+            &dst_fs_config,
+            part,
+            false,
+        )?;
+        file_contexts_merged += merge_config_lines(
+            &[
+                config_dir.join(format!("{part}_file_contexts")),
+                src_part.join("file_contexts"),
+            ],
+            &dst_file_contexts,
+            part,
+            true,
+        )?;
+
+        info!(
+            partition = part,
+            files_copied = copied,
+            "merge_transsion.partition.done"
+        );
+        merged_partitions.push(part.to_string());
+    }
+
+    if merged_partitions.is_empty() {
+        bail!(
+            "no Transsion tr_* partition directories found under {}",
+            dir.display()
+        );
+    }
+
+    Ok(MergeTranssionReport {
+        target: system_dir,
+        merged_partitions,
+        files_copied,
+        imports_added,
+        fs_config_merged,
+        file_contexts_merged,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

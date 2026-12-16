@@ -1,6 +1,7 @@
 use crate::{
     avb, binary, cli, debug, device, ext4_build, fstab, inspect, kernelsu, lk, magisk, merge,
-    mount, payload, port, repack, sdat, selinux, sparse, unzip, vendor_port, workspace,
+    mount, payload, port, port_fixes, repack, sdat, selinux, sparse, unzip, vendor_port,
+    workspace,
 };
 use anyhow::Result;
 use rmcp::{
@@ -117,6 +118,8 @@ struct RepackParams {
     /// Keep intermediate partition .img files
     #[serde(default)]
     keep_partitions: bool,
+    /// Override all filesystem entry timestamps (Unix epoch seconds)
+    timestamp: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -593,6 +596,37 @@ struct MergeOplusParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct MergeTranssionParams {
+    /// Unpacked ROM directory containing system/ and tr_* partition directories
+    dir: PathBuf,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct Vendor64bitParams {
+    /// Unpacked vendor directory
+    vendor_dir: PathBuf,
+    /// Also add triple-SIM telephony properties
+    #[serde(default)]
+    triple_sim: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SepolicyPermissiveParams {
+    /// Target unpacked directory
+    dir: PathBuf,
+    /// Optional comma-separated SELinux domains
+    domains: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct AdbOnBootParams {
+    /// Target unpacked directory
+    dir: PathBuf,
+    /// Optional adbkey.pub path to install as /adb_keys (sets ro.adb.secure=1)
+    pubkey: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct CleanVendorParams {
     /// Target unpacked partition directory
     target: PathBuf,
@@ -876,13 +910,16 @@ impl OprekerMcpServer {
             return e;
         }
         run_blocking("repack_image", move || {
-            repack::run_repack(
+            repack::run_repack_with_options(
                 &p.dir,
-                p.out.as_deref(),
-                p.compress.as_deref(),
-                p.sparse,
-                p.keep_partitions,
-                None,
+                repack::RepackOptions {
+                    out: p.out.as_deref(),
+                    compress: p.compress.as_deref(),
+                    sparse: p.sparse,
+                    keep_partitions: p.keep_partitions,
+                    jobs: None,
+                    timestamp: p.timestamp,
+                },
             )?;
             Ok(json!({
                 "status": "ok",
@@ -1450,6 +1487,76 @@ impl OprekerMcpServer {
         }
         run_blocking("merge_oplus", move || {
             let r = vendor_port::run_merge_oplus(&p.source, &p.out, p.partitions.as_deref())?;
+            Ok(serde_json::to_value(r)?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "merge_transsion",
+        description = "Merge Transsion tr_* partitions (tr_carrier, tr_company, tr_mi, tr_preload, tr_product, tr_region, tr_theme) into system/ with build.prop imports and fs_config/file_contexts",
+        annotations(read_only_hint = false)
+    )]
+    async fn merge_transsion(
+        &self,
+        Parameters(p): Parameters<MergeTranssionParams>,
+    ) -> CallToolResult {
+        if let Err(e) = self.require_write("merge_transsion") {
+            return e;
+        }
+        run_blocking("merge_transsion", move || {
+            let r = merge::merge_transsion(&p.dir)?;
+            Ok(serde_json::to_value(r)?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "vendor_64bit",
+        description = "Apply 64-bit-only vendor fixes (odm/build.prop, strip OMX from vintf/init, update MTK C2 to -64b, optional triple-SIM props)",
+        annotations(read_only_hint = false)
+    )]
+    async fn vendor_64bit(&self, Parameters(p): Parameters<Vendor64bitParams>) -> CallToolResult {
+        if let Err(e) = self.require_write("vendor_64bit") {
+            return e;
+        }
+        run_blocking("vendor_64bit", move || {
+            let r = port_fixes::run_vendor_64bit(&p.vendor_dir, p.triple_sim)?;
+            Ok(serde_json::to_value(r)?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "sepolicy_permissive",
+        description = "Inject (typepermissive <domain>) into *_sepolicy.cil and androidboot.selinux=permissive into boot cmdline/boot.json",
+        annotations(read_only_hint = false)
+    )]
+    async fn sepolicy_permissive(
+        &self,
+        Parameters(p): Parameters<SepolicyPermissiveParams>,
+    ) -> CallToolResult {
+        if let Err(e) = self.require_write("sepolicy_permissive") {
+            return e;
+        }
+        run_blocking("sepolicy_permissive", move || {
+            let r = port_fixes::run_sepolicy_permissive(&p.dir, p.domains.as_deref())?;
+            Ok(serde_json::to_value(r)?)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "adb_on_boot",
+        description = "Inject ADB on boot in init.*.rc and set debuggable/logd props in build.prop",
+        annotations(read_only_hint = false)
+    )]
+    async fn adb_on_boot(&self, Parameters(p): Parameters<AdbOnBootParams>) -> CallToolResult {
+        if let Err(e) = self.require_write("adb_on_boot") {
+            return e;
+        }
+        run_blocking("adb_on_boot", move || {
+            let r = port_fixes::run_adb_on_boot_with_pubkey(&p.dir, p.pubkey.as_deref())?;
             Ok(serde_json::to_value(r)?)
         })
         .await

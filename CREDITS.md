@@ -17,6 +17,7 @@ All implementations in `opreker` are written from scratch in pure Rust, referenc
 | `dumprs` | ardiandideyashidiq | GPL-3.0 | One-shot `dump` pipeline (`device_info.json`, `all_files.txt`), `boot/avb.txt`, `boot/ikconfig`, DTB-to-DTS rendering, `.new.dat.xz` and `.7z` support |
 | [dumpyara](https://github.com/sebaubuntu-python/dumpyara) | sebaubuntu-python | GPL-3.0 | Firmware dump directory layout, partition extraction pipeline, and `build.prop` metadata conventions |
 | [mysticgsi](https://github.com/MysticGSI/mysticgsi) | MysticGSI | — | `merge-oplus` (`my_*` partition merging), `detect-rom` (ColorOS/OxygenOS/RealmeUI/HyperOS/MIUI/OneUI/NothingOS/EMUI/ZUI/MyOS/Pixel), `clean-vendor` (prop & OPLUS XML feature cleaner), `hex-patch`, `elf-stub`, and `extract-apex` |
+| [Transsion-vendor64_32-to-vendor64-only-fix](https://github.com/Azinumbawan/Transsion-vendor64_32-to-vendor64-only-fix) | Azinumbawan | — | `vendor-64bit` (`odm/build.prop` 64-bit-only ABI/zygote props, OMX VINTF/init stripping, MediaTek C2 `-64b` service update, `--triple-sim`), `sepolicy-permissive`, `adb-on-boot`, `merge-transsion`, and `repack --timestamp` |
 
 ---
 

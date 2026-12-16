@@ -15,7 +15,9 @@ pub(crate) use formats::{
     payload, ramdisk, rockchip, sdat, sparse, splash, unzip, vendor_fmt,
 };
 pub(crate) use fs::{erofs, erofs_build, ext4, ext4_build, f2fs, f2fs_build, romfs, squashfs};
-pub(crate) use patch::{binary, fstab, kernelsu, lk, magisk, port, selinux, vendor_port};
+pub(crate) use patch::{
+    binary, fstab, kernelsu, lk, magisk, port, port_fixes, selinux, vendor_port,
+};
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
@@ -91,6 +93,9 @@ enum Commands {
         /// Number of rayon worker threads (defaults to all logical CPUs)
         #[arg(short, long)]
         jobs: Option<usize>,
+        /// Override all filesystem entry timestamps (Unix epoch seconds, e.g. 1760268600)
+        #[arg(long)]
+        timestamp: Option<u64>,
     },
     /// Instantly mount a super.img or EROFS partition image via FUSE (with CoW delta overlay)
     Mount {
@@ -468,6 +473,35 @@ enum Commands {
         #[arg(long)]
         partitions: Option<String>,
     },
+    /// Merge Transsion tr_* partitions (tr_carrier, tr_company, tr_mi, tr_preload, tr_product, tr_region, tr_theme) into system/
+    MergeTranssion {
+        /// Unpacked ROM directory containing system/ and tr_* partition directories
+        dir: PathBuf,
+    },
+    /// Apply 64-bit-only vendor fixes (odm/build.prop, strip OMX from vintf/init, update MTK C2 to -64b)
+    Vendor64bit {
+        /// Unpacked vendor directory
+        vendor_dir: PathBuf,
+        /// Also add triple-SIM telephony properties
+        #[arg(long, default_value_t = false)]
+        triple_sim: bool,
+    },
+    /// Inject (typepermissive <domain>) into *_sepolicy.cil and androidboot.selinux=permissive into boot cmdline/boot.json
+    SepolicyPermissive {
+        /// Target unpacked directory
+        dir: PathBuf,
+        /// Comma-separated SELinux domains (defaults to system_server,adbd,mediaswcodec,hal_keymint_default,hal_keymaster_default,hal_gatekeeper_default)
+        #[arg(long)]
+        domains: Option<String>,
+    },
+    /// Inject ADB on boot in init.*.rc and set debuggable/logd props in build.prop
+    AdbOnBoot {
+        /// Target unpacked directory
+        dir: PathBuf,
+        /// Optional adbkey.pub path to install as /adb_keys (sets ro.adb.secure=1)
+        #[arg(long)]
+        pubkey: Option<PathBuf>,
+    },
     /// Strip conflicting hardware-specific vendor props and disable problematic OPLUS XML features
     CleanVendor {
         /// Target unpacked partition directory
@@ -720,6 +754,7 @@ pub fn run() -> Result<()> {
             no_sparse,
             keep_partitions,
             jobs,
+            timestamp,
         } => {
             let sparse_override = if sparse {
                 Some(true)
@@ -728,13 +763,16 @@ pub fn run() -> Result<()> {
             } else {
                 None
             };
-            repack::run_repack(
+            repack::run_repack_with_options(
                 &dir,
-                out.as_deref(),
-                compress.as_deref(),
-                sparse_override,
-                keep_partitions,
-                jobs,
+                repack::RepackOptions {
+                    out: out.as_deref(),
+                    compress: compress.as_deref(),
+                    sparse: sparse_override,
+                    keep_partitions,
+                    jobs,
+                    timestamp,
+                },
             )
         }
         Commands::Mount {
@@ -1044,6 +1082,17 @@ pub fn run() -> Result<()> {
                     .collect()
             });
             vendor_port::run_merge_oplus(&source, &out, list.as_deref()).map(|_| ())
+        }
+        Commands::MergeTranssion { dir } => merge::merge_transsion(&dir).map(|_| ()),
+        Commands::Vendor64bit {
+            vendor_dir,
+            triple_sim,
+        } => port_fixes::run_vendor_64bit(&vendor_dir, triple_sim).map(|_| ()),
+        Commands::SepolicyPermissive { dir, domains } => {
+            port_fixes::run_sepolicy_permissive(&dir, domains.as_deref()).map(|_| ())
+        }
+        Commands::AdbOnBoot { dir, pubkey } => {
+            port_fixes::run_adb_on_boot_with_pubkey(&dir, pubkey.as_deref()).map(|_| ())
         }
         Commands::CleanVendor { target } => vendor_port::run_clean_vendor(&target).map(|_| ()),
         Commands::DetectRom { dir } => {

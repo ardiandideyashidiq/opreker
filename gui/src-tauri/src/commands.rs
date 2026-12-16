@@ -193,6 +193,7 @@ pub async fn repack_workspace(
     dir: String,
     out_path: Option<String>,
     compression: Option<String>,
+    timestamp: Option<u64>,
 ) -> Result<CommandOutput, String> {
     let mut args = vec!["repack".into(), dir];
     if let Some(out) = out_path.filter(|s| !s.trim().is_empty()) {
@@ -202,6 +203,10 @@ pub async fn repack_workspace(
     if let Some(comp) = compression.filter(|s| !s.trim().is_empty()) {
         args.push("-z".into());
         args.push(comp);
+    }
+    if let Some(ts) = timestamp {
+        args.push("--timestamp".into());
+        args.push(ts.to_string());
     }
     tauri::async_runtime::spawn_blocking(move || exec_opreker(&app, &args))
         .await

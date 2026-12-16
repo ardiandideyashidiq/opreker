@@ -179,6 +179,34 @@ const PATCH_ACTIONS = [
     flagHint: "unpacked_dir",
     destructive: false,
   },
+  {
+    id: "merge-transsion",
+    label: "Merge Transsion",
+    desc: "Merge tr_* dynamic partitions into system/ and update build.prop + contexts",
+    flagHint: "unpacked_dir",
+    destructive: true,
+  },
+  {
+    id: "vendor-64bit",
+    label: "Vendor 64-bit Fix",
+    desc: "Strip 32-bit OMX/zygote and switch vendor/odm props to 64-bit only",
+    flagHint: "vendor_dir",
+    destructive: true,
+  },
+  {
+    id: "sepolicy-permissive",
+    label: "SEPolicy Permissive",
+    desc: "Inject typepermissive domains into *_sepolicy.cil and boot cmdline",
+    flagHint: "unpacked_dir",
+    destructive: true,
+  },
+  {
+    id: "adb-on-boot",
+    label: "ADB on Boot",
+    desc: "Enable early ADB USB config in init.*.rc and debuggable build.prop",
+    flagHint: "unpacked_dir",
+    destructive: true,
+  },
 ] as const;
 
 const COMPRESSION_OPTIONS = [
@@ -354,6 +382,7 @@ export default function App() {
   const [repackDir, setRepackDir] = useState("");
   const [repackOut, setRepackOut] = useState("");
   const [compression, setCompression] = useState("lz4");
+  const [repackTimestamp, setRepackTimestamp] = useState("");
   const [statusOutput, setStatusOutput] = useState<CommandOutput | null>(null);
 
   // Patching state
@@ -693,7 +722,12 @@ export default function App() {
     setSection("unpack");
     void execute(
       "repack_workspace",
-      { dir: target.path, out: outPath, compression },
+      {
+        dir: target.path,
+        out: outPath,
+        compression,
+        timestamp: repackTimestamp.trim() ? Number(repackTimestamp.trim()) : null,
+      },
       `Repacking ${target.name}…`,
       () => {
         void refreshProjects(activeProject.name, false);
@@ -1282,6 +1316,20 @@ export default function App() {
                         </div>
                       </div>
 
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-medium text-muted-foreground">
+                          Timestamp (Unix, optional)
+                        </label>
+                        <Input
+                          type="number"
+                          inputMode="numeric"
+                          value={repackTimestamp}
+                          onChange={(e) => setRepackTimestamp(e.target.value)}
+                          placeholder="e.g. 1760268600"
+                          className="font-mono text-xs"
+                        />
+                      </div>
+
                       <div className="flex gap-2 pt-1">
                         <Button
                           variant="outline"
@@ -1308,6 +1356,9 @@ export default function App() {
                                 dir: repackDir.trim(),
                                 outPath: repackOut.trim() || null,
                                 compression,
+                                timestamp: repackTimestamp.trim()
+                                  ? Number(repackTimestamp.trim())
+                                  : null,
                               },
                               `Repacking ${repackDir.trim()}…`
                             )

@@ -1,6 +1,6 @@
 # Agent-Native MCP Server (`opreker mcp`)
 
-`opreker` includes a built-in, full-feature **Model Context Protocol (MCP)** server over `stdio` powered by [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk), `schemars`, and `tokio`. It exposes all **53 `opreker` capabilities** as typed JSON-RPC tools with structured JSON outputs and safety guardrails.
+`opreker` includes a built-in, full-feature **Model Context Protocol (MCP)** server over `stdio` powered by [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk), `schemars`, and `tokio`. It exposes all **57 `opreker` capabilities** as typed JSON-RPC tools with structured JSON outputs and safety guardrails.
 
 ---
 
@@ -67,7 +67,7 @@ Every tool declares MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `i
 | --- | --- | --- | --- |
 | `--read-only` | `inspect_image`, `workspace_status`, `project_list`, `project_scan`, `adb_devices`, `fastboot_devices`, `fastboot_getvar`, `mount_image` (`ro: true`), `lk_patch` (`dry_run: true` / `list: true`) | All file/image/device mutating tools | `READ_ONLY_MODE` |
 | Default (`opreker mcp`) | All local firmware, filesystem, archive, project, and patch tools + read-only device discovery + `adb_pull` | `fastboot_flash`, `fastboot_erase`, `fastboot_boot`, `fastboot_reboot`, `fastboot_set_active`, `fastboot_raw`, `adb_shell`, `adb_push`, `adb_install`, `adb_reboot` | `DEVICE_WRITE_DISABLED` |
-| `--allow-device-write` | All 53 tools | None | — |
+| `--allow-device-write` | All 57 tools | None | — |
 
 All tool errors return structured JSON in `structuredContent`:
 
@@ -81,7 +81,7 @@ All tool errors return structured JSON in `structuredContent`:
 
 ---
 
-## Complete Tool Reference (53 Tools)
+## Complete Tool Reference (57 Tools)
 
 ### Inspection & Workspace
 | Tool | Read-Only | Description |
@@ -98,7 +98,7 @@ All tool errors return structured JSON in `structuredContent`:
 | Tool | Read-Only | Description |
 | --- | --- | --- |
 | `unpack_image` | No | Unpack any supported firmware, filesystem, or bootloader image (auto-extracts boot ramdisk cpio, DTBs, `ikconfig`, and `avb.txt` when `deep: true`). |
-| `repack_image` | No | Lossless repack of an unpacked directory or FUSE mountpoint back into an image. |
+| `repack_image` | No | Lossless repack of an unpacked directory or FUSE mountpoint back into an image (supports `timestamp` override for fixed mtimes). |
 | `dump_firmware` | No | One-shot dump pipeline (`archive -> sdat/payload/super -> partitions + device_info.json + all_files.txt`). |
 | `unzip_archive` | No | Extract `.zip`, `.tar`, `.tar.gz`, `.tar.md5`, `.7z`, and `.ozip` archives. |
 | `mount_image` | Conditional | Mount `super.img` or EROFS via FUSE with CoW delta overlay (`ro: true` allowed in `--read-only`). |
@@ -131,6 +131,10 @@ All tool errors return structured JSON in `structuredContent`:
 | `lk_patch` | Conditional | Inspect, analyze security policies, or patch MediaTek `lk.img` (`dry_run`/`list` allowed in `--read-only`). |
 | `port_rom` | No | Automated boot image porting and/or system directory overlay + `build.prop` sync. |
 | `merge_oplus` | No | Merge unpacked OPLUS `my_*` partitions (`my_stock`, `my_product`, etc.) into a target directory with deduplicated `build.prop`. |
+| `merge_transsion` | No | Merge Transsion `tr_*` partitions (`tr_carrier`, `tr_company`, `tr_mi`, `tr_preload`, `tr_product`, `tr_region`, `tr_theme`) into `system/` with `build.prop` imports and `fs_config`/`file_contexts`. |
+| `vendor_64bit` | No | Apply 64-bit-only vendor fixes (`odm/build.prop`, strip OMX from `vintf`/`init`, update MTK C2 to `-64b`, optional `triple_sim` props). |
+| `sepolicy_permissive` | No | Inject `(typepermissive <domain>)` into `*_sepolicy.cil` and `androidboot.selinux=permissive` into `boot/cmdline` or `boot.json`. |
+| `adb_on_boot` | No | Inject ADB on boot in `init.*.rc` and set debuggable/logd props in `build.prop` (optional `pubkey` installs `/adb_keys` with `ro.adb.secure=1`). |
 | `clean_vendor` | No | Strip conflicting hardware-specific vendor props and disable problematic OPLUS XML features. |
 | `detect_rom` | Yes | Auto-detect ROM flavor & version (ColorOS, OxygenOS, RealmeUI, HyperOS, MIUI, OneUI, Pixel, EMUI, NothingOS, ZUI, MyOS) from `build.prop`. |
 | `hex_patch` | Conditional | Patch any binary by hex byte pattern search-and-replace (`dry_run: true` allowed in `--read-only`). |

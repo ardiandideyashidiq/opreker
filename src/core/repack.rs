@@ -30,6 +30,17 @@ const S_IFDIR: u16 = 0o040000;
 const S_IFCHR: u16 = 0o020000;
 const S_IFIFO: u16 = 0o010000;
 
+#[derive(Debug, Clone, Default)]
+pub struct RepackOptions<'a> {
+    pub out: Option<&'a Path>,
+    pub compress: Option<&'a str>,
+    pub sparse: Option<bool>,
+    pub keep_partitions: bool,
+    pub jobs: Option<usize>,
+    pub timestamp: Option<u64>,
+}
+
+#[allow(dead_code)]
 pub fn run_repack(
     unpacked_dir: &Path,
     out_opt: Option<&Path>,
@@ -38,6 +49,28 @@ pub fn run_repack(
     keep_partitions: bool,
     jobs: Option<usize>,
 ) -> Result<()> {
+    run_repack_with_options(
+        unpacked_dir,
+        RepackOptions {
+            out: out_opt,
+            compress: compress_override,
+            sparse: sparse_override,
+            keep_partitions,
+            jobs,
+            timestamp: None,
+        },
+    )
+}
+
+pub fn run_repack_with_options(unpacked_dir: &Path, opts: RepackOptions<'_>) -> Result<()> {
+    let RepackOptions {
+        out: out_opt,
+        compress: compress_override,
+        sparse: sparse_override,
+        keep_partitions,
+        jobs,
+        timestamp,
+    } = opts;
     let total_t0 = Instant::now();
 
     if let Some(n) = jobs {
@@ -121,6 +154,7 @@ pub fn run_repack(
                 compress_override,
                 sparse_override,
                 keep_partitions,
+                timestamp,
             );
         }
     }
@@ -159,8 +193,9 @@ pub fn run_repack(
             }
             let pb = &b.partitions[0];
             let part_dir = unpacked_dir.join(&pb.name);
-            let unmodified =
-                compress_override.is_none() && is_partition_unmodified(&config_dir, &part_dir, pb)?;
+            let unmodified = compress_override.is_none()
+                && timestamp.is_none()
+                && is_partition_unmodified(&config_dir, &part_dir, pb)?;
             if unmodified && sparse == b.original_is_sparse {
                 copy_file_fast_verified(baseline_img_path, out_path, Some(&b.original_sha256))?;
                 info!(
@@ -196,6 +231,7 @@ pub fn run_repack(
                 out_path,
                 compress,
                 rayon::current_num_threads(),
+                timestamp,
             )?;
             info!(
                 out = %out_path.display(),
@@ -227,6 +263,7 @@ pub fn run_repack(
                     part_out,
                     compress_override,
                     sparse_override,
+                    timestamp,
                     total_t0,
                 );
             }
@@ -266,6 +303,7 @@ pub fn run_repack(
 
     if let Some((ref b, _)) = baseline_ctx
         && compress_override.is_none()
+        && timestamp.is_none()
         && b.is_super
     {
         if let Some(ref expected_layout_hash) = b.super_layout_sha256 {
@@ -415,6 +453,7 @@ pub fn run_repack(
                     &img_path,
                     compress,
                     workers_per_part,
+                    timestamp,
                 )?;
 
                 let img_size = fs::metadata(&img_path)?.len();
@@ -661,6 +700,16 @@ fn build_selinux_by_parent(
     map
 }
 
+fn apply_timestamp_override(entries: &mut [ErofsBuildEntry], timestamp: Option<u64>) {
+    if let Some(ts) = timestamp {
+        for entry in entries {
+            entry.manifest.mtime = ts;
+            entry.manifest.mtime_nsec = 0;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_erofs_from_manifest(
     part_name: &str,
     config_dir: &Path,
@@ -669,6 +718,7 @@ fn build_erofs_from_manifest(
     out_img: &Path,
     compress: &str,
     _workers: usize,
+    timestamp: Option<u64>,
 ) -> Result<()> {
     let fs_cfg = load_fs_config(config_dir, part_name);
     let fc = load_file_contexts(config_dir, part_name);
@@ -733,6 +783,7 @@ fn build_erofs_from_manifest(
         &mut entries,
     )?;
 
+    apply_timestamp_override(&mut entries, timestamp);
     build_erofs_image(part_name, entries, None, out_img, compress)
 }
 
@@ -875,6 +926,7 @@ fn run_repack_overlay(
     compress_override: Option<&str>,
     sparse_override: Option<bool>,
     keep_partitions: bool,
+    timestamp: Option<u64>,
 ) -> Result<()> {
     let total_t0 = Instant::now();
     let state = load_mount_state(state_dir)?;
@@ -946,6 +998,7 @@ fn run_repack_overlay(
             out_path,
             compress,
             rayon::current_num_threads(),
+            timestamp,
         )?;
         info!(
             out = %out_path.display(),
@@ -976,7 +1029,9 @@ fn run_repack_overlay(
         .map(|part| -> Result<(String, PathBuf, u64)> {
             let t_part = Instant::now();
             let img_path = part_tmp_dir.join(format!("{}.img", part.name));
-            let is_mod = mod_parts.contains(&part.name) || compress_override.is_some();
+            let is_mod = mod_parts.contains(&part.name)
+                || compress_override.is_some()
+                || timestamp.is_some();
             if !is_mod {
                 extract_partition_raw(&src, part, &img_path)?;
                 let img_size = fs::metadata(&img_path)?.len();
@@ -1000,6 +1055,7 @@ fn run_repack_overlay(
                     &img_path,
                     compress,
                     workers_per_part,
+                    timestamp,
                 )?;
             } else {
                 extract_partition_raw(&src, part, &img_path)?;
@@ -1033,6 +1089,7 @@ fn run_repack_overlay(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_erofs_from_overlay(
     part_name: &str,
     vol: &ErofsVolume,
@@ -1041,6 +1098,7 @@ fn build_erofs_from_overlay(
     out_img: &Path,
     compress: &str,
     _workers: usize,
+    timestamp: Option<u64>,
 ) -> Result<()> {
     let manifests = vol.scan_manifests()?;
 
@@ -1173,6 +1231,7 @@ fn build_erofs_from_overlay(
         )?;
     }
 
+    apply_timestamp_override(&mut entries, timestamp);
     build_erofs_image(part_name, entries, Some(vol), out_img, compress)
 }
 
@@ -1510,6 +1569,7 @@ fn run_repack_partition_in_super(
     out_path: &Path,
     compress_override: Option<&str>,
     sparse_override: Option<bool>,
+    timestamp: Option<u64>,
     total_t0: Instant,
 ) -> Result<()> {
     if sparse_override == Some(true) {
@@ -1517,7 +1577,7 @@ fn run_repack_partition_in_super(
     }
 
     let baseline_path = parent_config_dir.join("baseline.json");
-    if compress_override.is_none() && baseline_path.is_file() {
+    if compress_override.is_none() && timestamp.is_none() && baseline_path.is_file() {
         let b: BaselineMetadata = serde_json::from_slice(&fs::read(&baseline_path)?)
             .with_context(|| format!("failed to parse {}", baseline_path.display()))?;
         if let Some(pb) = b.partitions.iter().find(|p| p.name == part_name)
@@ -1569,6 +1629,7 @@ fn run_repack_partition_in_super(
         out_path,
         compress,
         rayon::current_num_threads(),
+        timestamp,
     )?;
     info!(
         partition = part_name,
@@ -1932,7 +1993,7 @@ mod tests {
         .unwrap();
 
         let out_img = work.join("rebuilt.img");
-        build_erofs_from_manifest("system", &cfg, &part_dir, &manifests, &out_img, "lz4", 1)
+        build_erofs_from_manifest("system", &cfg, &part_dir, &manifests, &out_img, "lz4", 1, None)
             .unwrap();
 
         let f = File::open(&out_img).unwrap();
