@@ -55,6 +55,7 @@ Name=opreker
 Comment=Pure-Rust Android Firmware & Device Workbench
 Exec=opreker-gui
 Icon=opreker
+StartupWMClass=dev.opreker.workbench
 Terminal=false
 Type=Application
 Categories=Development;Utility;

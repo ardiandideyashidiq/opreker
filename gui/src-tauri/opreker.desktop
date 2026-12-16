@@ -1,0 +1,9 @@
+[Desktop Entry]
+Categories=Development;Utility;
+Comment=Pure-Rust Android Firmware & Device Workbench
+Exec=opreker-gui
+Icon=opreker
+Name=opreker
+StartupWMClass=dev.opreker.workbench
+Terminal=false
+Type=Application
