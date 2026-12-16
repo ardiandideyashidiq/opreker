@@ -284,22 +284,49 @@ fn try_compress_lz4_file(
         let max_blocks = rem.div_ceil(EROFS_BLKSIZE).min(8);
 
         let mut chosen: Option<(usize, usize)> = None;
-        // Greedily try 8, 4, 2, 1 logical blocks into a single 4096-byte physical pcluster.
-        for try_blocks in [8usize, 4, 2, 1] {
-            let k = try_blocks.min(max_blocks);
-            if k == 0 {
-                continue;
-            }
-            if chosen.is_some_and(|(ck, _)| ck >= k) {
-                continue;
-            }
-            let end = (start + k * EROFS_BLKSIZE).min(data.len());
-            if let Ok(comp_len) = lz4_flex::block::compress_into(&data[start..end], comp_scratch)
-                && comp_len < EROFS_BLKSIZE
-                && comp_len > 0
+        // Adaptive greedy pcluster sizing: probe 2 blocks first; only try 4/8 when
+        // 2 blocks compresses well (< 2 KiB), and fall back to 1 block if 2 blocks
+        // doesn't fit in 4 KiB.
+        if max_blocks >= 2 {
+            let end2 = (start + 2 * EROFS_BLKSIZE).min(data.len());
+            if let Ok(c2) = lz4_flex::block::compress_into(&data[start..end2], comp_scratch)
+                && c2 < EROFS_BLKSIZE
+                && c2 > 0
             {
-                chosen = Some((k, comp_len));
-                break;
+                chosen = Some((2, c2));
+                if c2 < EROFS_BLKSIZE / 2 && max_blocks >= 4 {
+                    let end4 = (start + 4 * EROFS_BLKSIZE).min(data.len());
+                    if let Ok(c4) = lz4_flex::block::compress_into(&data[start..end4], comp_scratch)
+                        && c4 < EROFS_BLKSIZE
+                        && c4 > 0
+                    {
+                        chosen = Some((4, c4));
+                        if c4 < EROFS_BLKSIZE / 2 && max_blocks >= 8 {
+                            let end8 = (start + 8 * EROFS_BLKSIZE).min(data.len());
+                            if let Ok(c8) =
+                                lz4_flex::block::compress_into(&data[start..end8], comp_scratch)
+                                && c8 < EROFS_BLKSIZE
+                                && c8 > 0
+                            {
+                                chosen = Some((8, c8));
+                            } else {
+                                let _ =
+                                    lz4_flex::block::compress_into(&data[start..end4], comp_scratch);
+                            }
+                        }
+                    } else {
+                        let _ = lz4_flex::block::compress_into(&data[start..end2], comp_scratch);
+                    }
+                }
+            }
+        }
+        if chosen.is_none() {
+            let end1 = (start + EROFS_BLKSIZE).min(data.len());
+            if let Ok(c1) = lz4_flex::block::compress_into(&data[start..end1], comp_scratch)
+                && c1 < EROFS_BLKSIZE
+                && c1 > 0
+            {
+                chosen = Some((1, c1));
             }
         }
 
