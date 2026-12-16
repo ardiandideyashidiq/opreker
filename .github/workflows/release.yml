@@ -148,7 +148,8 @@ jobs:
             tar -czf "opreker-cli-${{ matrix.label }}.tar.gz" -C dist-cli opreker
           fi
 
-      - name: Build and publish Tauri desktop bundle
+      - name: Build and publish Tauri desktop bundle (Linux)
+        if: matrix.os_type == 'unix'
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -161,6 +162,12 @@ jobs:
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           generateReleaseNotes: ${{ github.ref_type == 'tag' }}
           args: ${{ matrix.tauri_args }}
+
+      - name: Build Tauri desktop bundle (Windows)
+        if: matrix.os_type == 'windows'
+        working-directory: gui
+        shell: bash
+        run: bun run tauri build ${{ matrix.tauri_args }}
 
       - name: Archive Windows installers (.exe & .msi)
         if: matrix.os_type == 'windows'
