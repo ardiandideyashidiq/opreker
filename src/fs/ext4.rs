@@ -1089,6 +1089,11 @@ fn set_path_mtime(path: &Path, secs: u64, nsec: u32) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(unix))]
+fn set_path_mtime(_path: &Path, _secs: u64, _nsec: u32) -> Result<()> {
+    Ok(())
+}
+
 fn create_special_node(path: &Path, mode: u16, rdev: u32) {
     #[cfg(unix)]
     {

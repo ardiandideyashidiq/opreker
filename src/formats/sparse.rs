@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, bail};
-use memmap2::{Advice, Mmap, MmapOptions};
+#[cfg(unix)]
+use memmap2::Advice;
+use memmap2::{Mmap, MmapOptions};
 use std::borrow::Cow;
 use std::fs::File;
 use std::path::Path;
@@ -52,6 +54,7 @@ impl ImageSource {
     pub fn open(file: &File) -> Result<Self> {
         // SAFETY: The input image is opened read-only and not mutated during unpack.
         let mmap = unsafe { MmapOptions::new().map(file) }.context("failed to mmap input image")?;
+        #[cfg(unix)]
         let _ = mmap.advise(Advice::WillNeed);
 
         if mmap.len() >= SPARSE_HEADER_SIZE && read_u32_le(&mmap, 0) == SPARSE_HEADER_MAGIC {
