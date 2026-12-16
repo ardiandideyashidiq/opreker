@@ -883,6 +883,7 @@ export default function App() {
                 key={item.id}
                 content={`${item.label} (${item.shortcut})`}
                 side="right"
+                triggerClassName="flex w-full"
               >
                 {btn}
               </Tooltip>
@@ -898,7 +899,11 @@ export default function App() {
             sidebarCollapsed ? "p-2 flex flex-col items-center" : "p-3"
           )}
         >
-          <Tooltip content="Logs" side="right">
+          <Tooltip
+            content="Logs"
+            side="right"
+            triggerClassName={sidebarCollapsed ? "flex justify-center" : "flex w-full"}
+          >
             <Button
               variant={logsOpen ? "secondary" : "ghost"}
               size={sidebarCollapsed ? "icon" : "default"}
@@ -927,7 +932,11 @@ export default function App() {
             </Button>
           </Tooltip>
 
-          <Tooltip content="Quick Actions (Ctrl+K)" side="right">
+          <Tooltip
+            content="Quick Actions (Ctrl+K)"
+            side="right"
+            triggerClassName={sidebarCollapsed ? "flex justify-center" : "flex w-full"}
+          >
             <Button
               variant="outline"
               size={sidebarCollapsed ? "icon" : "default"}
@@ -950,7 +959,11 @@ export default function App() {
             </Button>
           </Tooltip>
 
-          <Tooltip content={dark ? "Light Mode" : "Dark Mode"} side="right">
+          <Tooltip
+            content={dark ? "Light Mode" : "Dark Mode"}
+            side="right"
+            triggerClassName={sidebarCollapsed ? "flex justify-center" : "flex w-full"}
+          >
             <Button
               variant="ghost"
               size={sidebarCollapsed ? "icon" : "default"}

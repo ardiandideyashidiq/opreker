@@ -7,6 +7,7 @@ export interface TooltipProps {
   children: React.ReactNode;
   side?: "top" | "bottom" | "left" | "right";
   className?: string;
+  triggerClassName?: string;
 }
 
 export function Tooltip({
@@ -14,6 +15,7 @@ export function Tooltip({
   children,
   side = "top",
   className,
+  triggerClassName,
 }: TooltipProps) {
   const [open, setOpen] = React.useState(false);
   const [coords, setCoords] = React.useState<{ top: number; left: number } | null>(
@@ -83,7 +85,7 @@ export function Tooltip({
         onFocus={handleOpen}
         onBlur={handleClose}
         aria-describedby={open ? tooltipId : undefined}
-        className="inline-flex items-center"
+        className={cn("inline-flex items-center", triggerClassName)}
       >
         {children}
       </span>
