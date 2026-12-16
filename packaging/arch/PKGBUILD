@@ -22,7 +22,7 @@ options=('!lto')
 build() {
   local root_dir="${startdir}/../.."
 
-  # 1. Build pure-Rust CLI binaries (opreker, opr)
+  # 1. Build pure-Rust CLI binary (opreker)
   cd "${root_dir}"
   cargo build --release --locked
 
@@ -39,9 +39,8 @@ build() {
 package() {
   local root_dir="${startdir}/../.."
 
-  # CLI binaries
+  # CLI binary
   install -Dm755 "${root_dir}/target/release/opreker" "${pkgdir}/usr/bin/opreker"
-  install -Dm755 "${root_dir}/target/release/opr" "${pkgdir}/usr/bin/opr"
 
   # Tauri desktop binary
   install -Dm755 "${root_dir}/gui/src-tauri/target/release/opreker-gui" "${pkgdir}/usr/bin/opreker-gui"

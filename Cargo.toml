@@ -8,10 +8,6 @@ default-run = "opreker"
 name = "opreker"
 path = "src/main.rs"
 
-[[bin]]
-name = "opr"
-path = "src/bin/opr.rs"
-
 [features]
 default = ["mcp"]
 mcp = ["dep:rmcp", "dep:schemars", "dep:tokio"]

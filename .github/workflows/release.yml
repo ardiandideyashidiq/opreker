@@ -116,7 +116,7 @@ jobs:
         working-directory: gui
         run: bun install --frozen-lockfile
 
-      - name: Build CLI binaries (opreker & opr)
+      - name: Build CLI binary (opreker)
         shell: bash
         run: |
           if [[ -n "${{ matrix.target }}" ]]; then
@@ -128,11 +128,11 @@ jobs:
           fi
           mkdir -p dist-cli
           if [[ "${{ matrix.os_type }}" == "windows" ]]; then
-            cp "${BIN_DIR}/opreker.exe" "${BIN_DIR}/opr.exe" dist-cli/
-            (cd dist-cli && 7z a "../opreker-cli-${{ matrix.label }}.zip" opreker.exe opr.exe)
+            cp "${BIN_DIR}/opreker.exe" dist-cli/
+            (cd dist-cli && 7z a "../opreker-cli-${{ matrix.label }}.zip" opreker.exe)
           else
-            cp "${BIN_DIR}/opreker" "${BIN_DIR}/opr" dist-cli/
-            tar -czf "opreker-cli-${{ matrix.label }}.tar.gz" -C dist-cli opreker opr
+            cp "${BIN_DIR}/opreker" dist-cli/
+            tar -czf "opreker-cli-${{ matrix.label }}.tar.gz" -C dist-cli opreker
           fi
 
       - name: Build and publish Tauri desktop bundle
