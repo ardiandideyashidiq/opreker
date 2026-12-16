@@ -1,12 +1,26 @@
 use serde::Serialize;
-use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use tauri::{AppHandle, Emitter};
+use tracing::field::{Field, Visit};
+use tracing::{Event, Subscriber};
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::{Context, Layer};
+use tracing_subscriber::prelude::*;
 
-static ACTIVE_PID: AtomicU32 = AtomicU32::new(0);
+static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_LOGS: OnceLock<Mutex<JobLogState>> = OnceLock::new();
+static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+
+#[derive(Default)]
+struct JobLogState {
+    started: Option<Instant>,
+    buf: String,
+}
 
 #[derive(Debug, Serialize)]
 pub struct CommandOutput {
@@ -23,332 +37,428 @@ pub struct ProgressEvent {
     pub elapsed_ms: u64,
 }
 
-fn find_opreker_bin() -> PathBuf {
-    let bin_name = if cfg!(windows) { "opreker.exe" } else { "opreker" };
-
-    if let Ok(explicit) = std::env::var("OPREKER_BIN") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return p;
-        }
-    }
-
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(bin_name);
-            if sibling.is_file() {
-                return sibling;
-            }
-        }
-        for ancestor in exe.ancestors() {
-            for profile in ["release", "debug"] {
-                let candidate = ancestor.join("target").join(profile).join(bin_name);
-                if candidate.is_file() {
-                    return candidate;
-                }
-            }
-        }
-    }
-
-    let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for profile in ["release", "debug"] {
-        let candidate = manifest_root.join("target").join(profile).join(bin_name);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-
-    PathBuf::from(bin_name)
+struct FieldVisitor {
+    message: String,
+    fields: Vec<String>,
 }
 
-fn exec_opreker(app: &AppHandle, args: &[String]) -> Result<CommandOutput, String> {
-    let bin = find_opreker_bin();
-    let display = format!("opreker {}", args.join(" "));
-    let started = Instant::now();
-
-    let mut child = Command::new(&bin)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            format!(
-                "Failed to launch `{}` ({}): build the CLI first with `cargo build --release`",
-                bin.display(),
-                e
-            )
-        })?;
-
-    ACTIVE_PID.store(child.id(), Ordering::SeqCst);
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let app_err = app.clone();
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = String::new();
-        if let Some(pipe) = stderr_pipe {
-            let reader = BufReader::new(pipe);
-            for line in reader.lines().map_while(Result::ok) {
-                let _ = app_err.emit(
-                    "opreker:progress",
-                    ProgressEvent {
-                        line: line.clone(),
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                    },
-                );
-                buf.push_str(&line);
-                buf.push('\n');
-            }
+impl FieldVisitor {
+    fn new() -> Self {
+        Self {
+            message: String::new(),
+            fields: Vec::new(),
         }
-        buf
-    });
+    }
+}
 
-    let mut stdout_buf = String::new();
-    if let Some(pipe) = stdout_pipe {
-        let reader = BufReader::new(pipe);
-        for line in reader.lines().map_while(Result::ok) {
-            let _ = app.emit(
-                "opreker:progress",
-                ProgressEvent {
-                    line: line.clone(),
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                },
-            );
-            stdout_buf.push_str(&line);
-            stdout_buf.push('\n');
+impl Visit for FieldVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = format!("{value:?}");
+            if self.message.starts_with('"') && self.message.ends_with('"') && self.message.len() >= 2 {
+                self.message = self.message[1..self.message.len() - 1].to_string();
+            }
+        } else {
+            self.fields.push(format!("{}={:?}", field.name(), value));
         }
     }
 
-    let stderr_buf = err_handle.join().unwrap_or_default();
-    let status = child.wait().map_err(|e| e.to_string())?;
-    ACTIVE_PID.store(0, Ordering::SeqCst);
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.message = value.to_string();
+        } else {
+            self.fields.push(format!("{}=\"{}\"", field.name(), value));
+        }
+    }
 
-    Ok(CommandOutput {
-        ok: status.success(),
-        exit_code: status.code().unwrap_or(-1),
-        stdout: stdout_buf,
-        stderr: stderr_buf,
-        command: display,
-    })
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.fields.push(format!("{}={}", field.name(), value));
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.fields.push(format!("{}={}", field.name(), value));
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.fields.push(format!("{}={}", field.name(), value));
+    }
+}
+
+struct TauriProgressLayer;
+
+impl<S: Subscriber> Layer<S> for TauriProgressLayer {
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let mut visitor = FieldVisitor::new();
+        event.record(&mut visitor);
+
+        let level = event.metadata().level();
+        let mut line = String::new();
+        let _ = write!(line, "{level:>5} {}", visitor.message);
+        if !visitor.fields.is_empty() {
+            let _ = write!(line, " {}", visitor.fields.join(" "));
+        }
+
+        let elapsed_ms = {
+            let state = ACTIVE_LOGS.get_or_init(|| Mutex::new(JobLogState::default()));
+            if let Ok(mut guard) = state.lock() {
+                guard.buf.push_str(&line);
+                guard.buf.push('\n');
+                guard
+                    .started
+                    .map(|s| s.elapsed().as_millis() as u64)
+                    .unwrap_or(0)
+            } else {
+                0
+            }
+        };
+
+        if let Some(app) = APP_HANDLE.get() {
+            let _ = app.emit(
+                "opreker:progress",
+                ProgressEvent { line, elapsed_ms },
+            );
+        }
+    }
+}
+
+pub fn init_tracing(app: AppHandle) {
+    let _ = APP_HANDLE.set(app);
+    let _ = ACTIVE_LOGS.set(Mutex::new(JobLogState::default()));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(TauriProgressLayer)
+        .try_init();
+}
+
+fn start_job_capture() {
+    CANCEL_REQUESTED.store(false, Ordering::SeqCst);
+    let state = ACTIVE_LOGS.get_or_init(|| Mutex::new(JobLogState::default()));
+    if let Ok(mut guard) = state.lock() {
+        guard.started = Some(Instant::now());
+        guard.buf.clear();
+    }
+}
+
+fn finish_job_capture() -> String {
+    let state = ACTIVE_LOGS.get_or_init(|| Mutex::new(JobLogState::default()));
+    if let Ok(mut guard) = state.lock() {
+        guard.started = None;
+        std::mem::take(&mut guard.buf)
+    } else {
+        String::new()
+    }
+}
+
+fn run_in_process<F>(command: String, f: F) -> CommandOutput
+where
+    F: FnOnce() -> anyhow::Result<Option<String>>,
+{
+    start_job_capture();
+    let res = f();
+    let logs = finish_job_capture();
+
+    match res {
+        Ok(Some(json_or_text)) => {
+            let stdout = if json_or_text.trim().is_empty() {
+                logs
+            } else {
+                json_or_text
+            };
+            CommandOutput {
+                ok: true,
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+                command,
+            }
+        }
+        Ok(None) => CommandOutput {
+            ok: true,
+            exit_code: 0,
+            stdout: logs,
+            stderr: String::new(),
+            command,
+        },
+        Err(err) => CommandOutput {
+            ok: false,
+            exit_code: 1,
+            stdout: logs,
+            stderr: format!("{err:#}"),
+            command,
+        },
+    }
 }
 
 #[tauri::command]
 pub fn cancel_active_command() -> bool {
-    let pid = ACTIVE_PID.swap(0, Ordering::SeqCst);
-    if pid == 0 {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
-    }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/F"])
-            .status();
-    }
+    CANCEL_REQUESTED.store(true, Ordering::SeqCst);
     true
 }
 
 #[tauri::command]
-pub async fn run_opreker(app: AppHandle, args: Vec<String>) -> Result<CommandOutput, String> {
-    tauri::async_runtime::spawn_blocking(move || exec_opreker(&app, &args))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub async fn inspect_image(app: AppHandle, path: String) -> Result<CommandOutput, String> {
-    let args = vec!["inspect".into(), path, "--json".into()];
-    tauri::async_runtime::spawn_blocking(move || exec_opreker(&app, &args))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub async fn unpack_image(
-    app: AppHandle,
-    path: String,
-    out_dir: Option<String>,
-    no_deep: bool,
-) -> Result<CommandOutput, String> {
-    let mut args = vec!["unpack".into(), path];
-    if let Some(out) = out_dir.filter(|s| !s.trim().is_empty()) {
-        args.push("--out".into());
-        args.push(out);
-    }
-    if no_deep {
-        args.push("--no-deep".into());
-    }
-    tauri::async_runtime::spawn_blocking(move || exec_opreker(&app, &args))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub async fn repack_workspace(
-    app: AppHandle,
-    dir: String,
-    out_path: Option<String>,
-    compression: Option<String>,
-    timestamp: Option<u64>,
-) -> Result<CommandOutput, String> {
-    let mut args = vec!["repack".into(), dir];
-    if let Some(out) = out_path.filter(|s| !s.trim().is_empty()) {
-        args.push("--out".into());
-        args.push(out);
-    }
-    if let Some(comp) = compression.filter(|s| !s.trim().is_empty()) {
-        args.push("-z".into());
-        args.push(comp);
-    }
-    if let Some(ts) = timestamp {
-        args.push("--timestamp".into());
-        args.push(ts.to_string());
-    }
-    tauri::async_runtime::spawn_blocking(move || exec_opreker(&app, &args))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub async fn workspace_status(app: AppHandle, dir: String) -> Result<CommandOutput, String> {
-    let args = vec!["status".into(), dir];
-    tauri::async_runtime::spawn_blocking(move || exec_opreker(&app, &args))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub async fn workspace_status_json(app: AppHandle, dir: String) -> Result<CommandOutput, String> {
-    let args = vec!["status".into(), dir, "--json".into()];
-    tauri::async_runtime::spawn_blocking(move || exec_opreker(&app, &args))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-fn push_project_root(args: &mut Vec<String>, root: Option<String>) {
-    if let Some(r) = root.filter(|s| !s.trim().is_empty()) {
-        args.push("--root".into());
-        args.push(r);
-    }
-}
-
-async fn run_project_cmd(app: AppHandle, args: Vec<String>) -> Result<CommandOutput, String> {
-    tauri::async_runtime::spawn_blocking(move || exec_opreker(&app, &args))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub async fn project_list(app: AppHandle, root: Option<String>) -> Result<CommandOutput, String> {
-    let mut args = vec!["project".into(), "list".into(), "--json".into()];
-    push_project_root(&mut args, root);
-    run_project_cmd(app, args).await
-}
-
-#[tauri::command]
-pub async fn project_init(
-    app: AppHandle,
-    name: String,
-    root: Option<String>,
-) -> Result<CommandOutput, String> {
-    let mut args = vec!["project".into(), "init".into(), name, "--json".into()];
-    push_project_root(&mut args, root);
-    run_project_cmd(app, args).await
-}
-
-#[tauri::command]
-pub async fn project_open(
-    app: AppHandle,
-    name: String,
-    root: Option<String>,
-) -> Result<CommandOutput, String> {
-    let mut args = vec!["project".into(), "open".into(), name, "--json".into()];
-    push_project_root(&mut args, root);
-    run_project_cmd(app, args).await
-}
-
-#[tauri::command]
-pub async fn project_scan(
-    app: AppHandle,
-    name: Option<String>,
-    root: Option<String>,
-) -> Result<CommandOutput, String> {
-    let mut args = vec!["project".into(), "scan".into()];
-    if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
-        args.push(n);
-    }
-    args.push("--json".into());
-    push_project_root(&mut args, root);
-    run_project_cmd(app, args).await
-}
-
-#[tauri::command]
-pub async fn project_delete(
-    app: AppHandle,
-    name: String,
-    root: Option<String>,
-) -> Result<CommandOutput, String> {
-    let mut args = vec!["project".into(), "delete".into(), name, "--json".into()];
-    push_project_root(&mut args, root);
-    run_project_cmd(app, args).await
-}
-
-#[tauri::command]
-pub async fn import_to_origin(origin_dir: String, source_path: String) -> Result<String, String> {
+pub async fn run_opreker(args: Vec<String>) -> Result<CommandOutput, String> {
+    let display = format!("opreker {}", args.join(" "));
     tauri::async_runtime::spawn_blocking(move || {
-        let src = PathBuf::from(&source_path);
-        let file_name = src
-            .file_name()
-            .ok_or_else(|| format!("Invalid source path: {}", source_path))?;
-        if !src.is_file() {
-            return Err(format!("Source file does not exist: {}", source_path));
-        }
-
-        let origin = PathBuf::from(&origin_dir);
-        std::fs::create_dir_all(&origin)
-            .map_err(|e| format!("Failed to create origin directory {}: {}", origin.display(), e))?;
-
-        let dest = origin.join(file_name);
-        if let (Ok(src_canon), Ok(dest_canon)) = (src.canonicalize(), dest.canonicalize()) {
-            if src_canon == dest_canon {
-                return Ok(dest.to_string_lossy().into_owned());
-            }
-        }
-
-        std::fs::copy(&src, &dest).map_err(|e| {
-            format!(
-                "Failed to copy {} to {}: {}",
-                src.display(),
-                dest.display(),
-                e
-            )
-        })?;
-
-        Ok(dest.to_string_lossy().into_owned())
+        Ok(run_in_process(display, || {
+            opreker::run_with_args(&args)?;
+            Ok(None)
+        }))
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn list_devices(app: AppHandle, mode: String) -> Result<CommandOutput, String> {
-    let args = match mode.as_str() {
-        "fastboot" => vec!["fastboot".into(), "devices".into()],
-        _ => vec!["adb".into(), "devices".into()],
-    };
-    tauri::async_runtime::spawn_blocking(move || exec_opreker(&app, &args))
-        .await
-        .map_err(|e| e.to_string())?
+pub async fn inspect_image(path: String) -> Result<CommandOutput, String> {
+    let display = format!("opreker inspect {path} --json");
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(run_in_process(display, || {
+            let val = opreker::core::inspect::inspect_image_json(Path::new(&path))?;
+            Ok(Some(serde_json::to_string_pretty(&val)?))
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn triage_logcat(app: AppHandle, path: String) -> Result<CommandOutput, String> {
-    let args = vec!["triage-logcat".into(), path];
-    tauri::async_runtime::spawn_blocking(move || exec_opreker(&app, &args))
-        .await
-        .map_err(|e| e.to_string())?
+pub async fn unpack_image(
+    path: String,
+    out_dir: Option<String>,
+    no_deep: bool,
+) -> Result<CommandOutput, String> {
+    let display = format!("opreker unpack {path}");
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(run_in_process(display, || {
+            let out_path = out_dir
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from);
+            opreker::cli::unpack::run_unpack(
+                Path::new(&path),
+                out_path.as_deref(),
+                false,
+                None,
+                None,
+                false,
+                !no_deep,
+            )?;
+            Ok(None)
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn repack_workspace(
+    dir: String,
+    out_path: Option<String>,
+    compression: Option<String>,
+    timestamp: Option<u64>,
+) -> Result<CommandOutput, String> {
+    let display = format!("opreker repack {dir}");
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(run_in_process(display, || {
+            let out = out_path.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+            let comp = compression.filter(|s| !s.trim().is_empty());
+            opreker::core::repack::run_repack_with_options(
+                Path::new(&dir),
+                opreker::core::repack::RepackOptions {
+                    out: out.as_deref(),
+                    compress: comp.as_deref(),
+                    sparse: None,
+                    keep_partitions: false,
+                    jobs: None,
+                    timestamp,
+                },
+            )?;
+            Ok(None)
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn workspace_status(dir: String) -> Result<CommandOutput, String> {
+    let display = format!("opreker status {dir}");
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(run_in_process(display, || {
+            let val = opreker::core::repack::status_json(Path::new(&dir))?;
+            Ok(Some(serde_json::to_string_pretty(&val)?))
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn workspace_status_json(dir: String) -> Result<CommandOutput, String> {
+    let display = format!("opreker status {dir} --json");
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(run_in_process(display, || {
+            let val = opreker::core::repack::status_json(Path::new(&dir))?;
+            Ok(Some(serde_json::to_string_pretty(&val)?))
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn list_devices(mode: String) -> Result<CommandOutput, String> {
+    let display = format!("opreker {mode} devices");
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(run_in_process(display, || {
+            if mode == "fastboot" {
+                let devs = opreker::device::fastboot::list_fastboot_devices()?;
+                if devs.is_empty() {
+                    Ok(Some(String::new()))
+                } else {
+                    let lines: Vec<String> = devs
+                        .into_iter()
+                        .map(|d| format!("{}\tfastboot", d.serial))
+                        .collect();
+                    Ok(Some(lines.join("\n")))
+                }
+            } else {
+                opreker::run_with_args(&["adb".into(), "devices".into()])?;
+                Ok(None)
+            }
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn triage_logcat(path: String) -> Result<CommandOutput, String> {
+    let display = format!("opreker triage-logcat {path}");
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(run_in_process(display, || {
+            let report = opreker::debug::logcat::run_triage_logcat(Path::new(&path))?;
+            Ok(Some(serde_json::to_string_pretty(&report)?))
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn project_list(root: Option<String>) -> Result<CommandOutput, String> {
+    let display = "opreker project list --json".to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(run_in_process(display, || {
+            let root_path = root.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+            let list = opreker::core::workspace::list_projects(root_path.as_deref())?;
+            Ok(Some(serde_json::to_string_pretty(&list)?))
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn project_init(name: String, root: Option<String>) -> Result<CommandOutput, String> {
+    let display = format!("opreker project init {name} --json");
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(run_in_process(display, || {
+            let root_path = root.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+            opreker::core::workspace::init_project(&name, root_path.as_deref(), None, None, None)?;
+            let scan = opreker::core::workspace::scan_project(&name, root_path.as_deref())?;
+            Ok(Some(serde_json::to_string_pretty(&scan)?))
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn project_open(name: String, root: Option<String>) -> Result<CommandOutput, String> {
+    let display = format!("opreker project open {name} --json");
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(run_in_process(display, || {
+            let root_path = root.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+            opreker::core::workspace::open_project(&name, root_path.as_deref())?;
+            let scan = opreker::core::workspace::scan_project(&name, root_path.as_deref())?;
+            Ok(Some(serde_json::to_string_pretty(&scan)?))
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn project_scan(
+    name: Option<String>,
+    root: Option<String>,
+) -> Result<CommandOutput, String> {
+    let display = "opreker project scan --json".to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(run_in_process(display, || {
+            let root_path = root.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+            let target_name = match name.filter(|s| !s.trim().is_empty()) {
+                Some(n) => n,
+                None => opreker::core::workspace::list_projects(root_path.as_deref())?
+                    .last_project
+                    .ok_or_else(|| anyhow::anyhow!("No active project selected"))?,
+            };
+            let scan = opreker::core::workspace::scan_project(&target_name, root_path.as_deref())?;
+            Ok(Some(serde_json::to_string_pretty(&scan)?))
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn project_delete(name: String, root: Option<String>) -> Result<CommandOutput, String> {
+    let display = format!("opreker project delete {name} --json");
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(run_in_process(display, || {
+            let root_path = root.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+            opreker::core::workspace::delete_project(&name, root_path.as_deref())?;
+            Ok(Some(
+                serde_json::json!({ "deleted": name }).to_string(),
+            ))
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn import_to_origin(
+    origin_dir: String,
+    source_path: String,
+) -> Result<CommandOutput, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let src = PathBuf::from(&source_path);
+        if !src.is_file() {
+            return Err(format!("Source file does not exist: {}", src.display()));
+        }
+        let file_name = src
+            .file_name()
+            .ok_or_else(|| "Source path has no file name".to_string())?;
+        let origin = PathBuf::from(&origin_dir);
+        fs::create_dir_all(&origin).map_err(|e| e.to_string())?;
+        let dest = origin.join(file_name);
+        if src != dest {
+            fs::copy(&src, &dest).map_err(|e| format!("Failed to copy to origin: {e}"))?;
+        }
+        let payload = serde_json::json!({
+            "source": src.display().to_string(),
+            "destination": dest.display().to_string(),
+        });
+        Ok(CommandOutput {
+            ok: true,
+            exit_code: 0,
+            stdout: payload.to_string(),
+            stderr: String::new(),
+            command: format!("import {} -> {}", src.display(), dest.display()),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

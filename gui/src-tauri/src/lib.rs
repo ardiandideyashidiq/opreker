@@ -4,6 +4,10 @@ mod commands;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            commands::init_tracing(app.handle().clone());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::cancel_active_command,
             commands::run_opreker,
@@ -12,14 +16,14 @@ pub fn run() {
             commands::repack_workspace,
             commands::workspace_status,
             commands::workspace_status_json,
+            commands::list_devices,
+            commands::triage_logcat,
             commands::project_list,
             commands::project_init,
             commands::project_open,
             commands::project_scan,
             commands::project_delete,
             commands::import_to_origin,
-            commands::list_devices,
-            commands::triage_logcat,
         ])
         .run(tauri::generate_context!())
         .expect("error while running opreker Tauri application");

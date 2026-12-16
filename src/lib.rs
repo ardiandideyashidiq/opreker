@@ -1,13 +1,13 @@
-mod cli;
-mod core;
-mod debug;
-mod device;
-mod formats;
-mod fs;
+pub mod cli;
+pub mod core;
+pub mod debug;
+pub mod device;
+pub mod formats;
+pub mod fs;
 #[cfg(feature = "mcp")]
 mod mcp;
-mod patch;
-mod util;
+pub mod patch;
+pub mod util;
 
 pub(crate) use core::{baseline, format, inspect, mount, overlay, repack, workspace};
 pub(crate) use formats::{
@@ -726,7 +726,17 @@ pub fn run() -> Result<()> {
             .init();
     }
 
-    match cli.command {
+    dispatch(cli.command)
+}
+
+/// Execute an `opreker` CLI command in-process from argument strings (without re-initializing tracing).
+pub fn run_with_args(args: &[String]) -> Result<()> {
+    let cli = Cli::try_parse_from(std::iter::once("opreker").chain(args.iter().map(String::as_str)))?;
+    dispatch(cli.command)
+}
+
+fn dispatch(command: Commands) -> Result<()> {
+    match command {
         Commands::Inspect { image, json } => inspect::run_inspect(&image, json),
         Commands::Unpack {
             image,
