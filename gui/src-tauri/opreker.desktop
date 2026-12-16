@@ -2,7 +2,7 @@
 Categories=Development;Utility;
 Comment=Pure-Rust Android Firmware & Device Workbench
 Exec=opreker-gui
-Icon=opreker
+Icon=opreker-gui
 Name=opreker
 StartupWMClass=dev.opreker.workbench
 Terminal=false

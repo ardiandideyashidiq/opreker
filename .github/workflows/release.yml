@@ -205,13 +205,13 @@ jobs:
 
           install -Dm755 "target/release/opreker" "$PKG_DIR/usr/bin/opreker"
           install -Dm755 "gui/src-tauri/target/release/opreker-gui" "$PKG_DIR/usr/bin/opreker-gui"
-          install -Dm644 "gui/src-tauri/icons/128x128.png" "$PKG_DIR/usr/share/icons/hicolor/128x128/apps/opreker.png"
+          install -Dm644 "gui/src-tauri/icons/128x128.png" "$PKG_DIR/usr/share/icons/hicolor/128x128/apps/opreker-gui.png"
           sed 's/^          //' > "$PKG_DIR/usr/share/applications/opreker.desktop" <<'EOF'
           [Desktop Entry]
           Name=opreker
           Comment=Pure-Rust Android Firmware & Device Workbench
           Exec=opreker-gui
-          Icon=opreker
+          Icon=opreker-gui
           StartupWMClass=dev.opreker.workbench
           Terminal=false
           Type=Application

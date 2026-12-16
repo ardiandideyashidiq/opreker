@@ -46,15 +46,15 @@ package() {
   install -Dm755 "${root_dir}/gui/src-tauri/target/release/opreker-gui" "${pkgdir}/usr/bin/opreker-gui"
 
   # Icon & desktop entry
-  install -Dm644 "${root_dir}/gui/src-tauri/icons/icon.png" \
-    "${pkgdir}/usr/share/icons/hicolor/128x128/apps/opreker.png"
+  install -Dm644 "${root_dir}/gui/src-tauri/icons/128x128.png" \
+    "${pkgdir}/usr/share/icons/hicolor/128x128/apps/opreker-gui.png"
 
   install -Dm644 /dev/stdin "${pkgdir}/usr/share/applications/opreker.desktop" <<'EOF'
 [Desktop Entry]
 Name=opreker
 Comment=Pure-Rust Android Firmware & Device Workbench
 Exec=opreker-gui
-Icon=opreker
+Icon=opreker-gui
 StartupWMClass=dev.opreker.workbench
 Terminal=false
 Type=Application
