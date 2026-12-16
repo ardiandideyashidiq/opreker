@@ -24,23 +24,41 @@ pub struct ProgressEvent {
 }
 
 fn find_opreker_bin() -> PathBuf {
+    let bin_name = if cfg!(windows) { "opreker.exe" } else { "opreker" };
+
+    if let Ok(explicit) = std::env::var("OPREKER_BIN") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return p;
+        }
+    }
+
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join("opreker");
-            if sibling.exists() {
+            let sibling = dir.join(bin_name);
+            if sibling.is_file() {
                 return sibling;
             }
         }
+        for ancestor in exe.ancestors() {
+            for profile in ["release", "debug"] {
+                let candidate = ancestor.join("target").join(profile).join(bin_name);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
     }
-    let workspace_release = PathBuf::from("../../target/release/opreker");
-    if workspace_release.exists() {
-        return workspace_release;
+
+    let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for profile in ["release", "debug"] {
+        let candidate = manifest_root.join("target").join(profile).join(bin_name);
+        if candidate.is_file() {
+            return candidate;
+        }
     }
-    let workspace_debug = PathBuf::from("../../target/debug/opreker");
-    if workspace_debug.exists() {
-        return workspace_debug;
-    }
-    PathBuf::from("opreker")
+
+    PathBuf::from(bin_name)
 }
 
 fn exec_opreker(app: &AppHandle, args: &[String]) -> Result<CommandOutput, String> {
