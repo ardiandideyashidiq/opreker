@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use tracing::info;
 
@@ -479,15 +480,59 @@ fn verify_partition_hash(path: &Path, expected_hex: &str) -> Result<()> {
     Ok(())
 }
 
+struct PayloadProgress {
+    pb: indicatif::ProgressBar,
+    done: AtomicU64,
+    last_log_step: AtomicU64,
+    total: u64,
+}
+
+impl PayloadProgress {
+    fn new(total: u64) -> Self {
+        Self {
+            pb: crate::util::progress::new_bar(total, "payload"),
+            done: AtomicU64::new(0),
+            last_log_step: AtomicU64::new(0),
+            total,
+        }
+    }
+
+    fn inc(&self, partition: &str) {
+        self.pb.inc(1);
+        let cur = self.done.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.total >= 20 {
+            let pct = (cur * 100) / self.total;
+            let step = pct / 5;
+            if step > 0 {
+                let prev = self.last_log_step.fetch_max(step, Ordering::Relaxed);
+                if step > prev {
+                    info!(
+                        done = cur,
+                        total = self.total,
+                        pct,
+                        partition,
+                        "payload.progress"
+                    );
+                }
+            }
+        }
+    }
+
+    fn finish(&self) {
+        self.pb.finish_and_clear();
+    }
+}
+
 fn extract_partition(
     src: &ImageSource,
     payload_data_offset: u64,
     block_size: u64,
     part: &PartitionUpdate,
-    name: &str,
     out_dir: &Path,
     verify: bool,
+    progress: &PayloadProgress,
 ) -> Result<PathBuf> {
+    let name = part.partition_name.as_str();
     let t0 = Instant::now();
     let new_size = part
         .new_partition_info
@@ -508,9 +553,11 @@ fn extract_partition(
     if new_size > 0 {
         file.set_len(new_size)?;
     }
-    part.operations
-        .par_iter()
-        .try_for_each(|op| apply_operation(src, payload_data_offset, block_size, op, &file))?;
+    part.operations.par_iter().try_for_each(|op| {
+        apply_operation(src, payload_data_offset, block_size, op, &file)?;
+        progress.inc(name);
+        Ok::<(), anyhow::Error>(())
+    })?;
     drop(file);
 
     if verify
@@ -520,6 +567,13 @@ fn extract_partition(
             .and_then(|i| i.hash.as_ref())
         && !hash.is_empty()
     {
+        if new_size >= 32 * 1024 * 1024 {
+            info!(
+                partition = name,
+                size_mb = new_size / (1024 * 1024),
+                "payload.partition.verifying"
+            );
+        }
         let expected = hex_lower(hash);
         verify_partition_hash(&out_path, &expected)
             .with_context(|| format!("partition {name} verification failed"))?;
@@ -598,6 +652,8 @@ pub fn extract_payload_to_dir(
 
     let data_offset = payload.info.data_offset;
     let block_size = payload.info.block_size;
+    let total_ops: u64 = selected.iter().map(|p| p.operations.len() as u64).sum();
+    let progress = PayloadProgress::new(total_ops);
     let result: Result<()> = if jobs == Some(1) || selected.len() <= 1 {
         selected.iter().try_for_each(|part| {
             extract_partition(
@@ -605,9 +661,9 @@ pub fn extract_payload_to_dir(
                 data_offset,
                 block_size,
                 part,
-                &part.partition_name,
                 out_dir,
                 verify,
+                &progress,
             )
             .map(|_| ())
         })
@@ -618,13 +674,14 @@ pub fn extract_payload_to_dir(
                 data_offset,
                 block_size,
                 part,
-                &part.partition_name,
                 out_dir,
                 verify,
+                &progress,
             )
             .map(|_| ())
         })
     };
+    progress.finish();
     if let Err(err) = result {
         // Remove partially written partition files to avoid confusing future runs.
         for part in &selected {
