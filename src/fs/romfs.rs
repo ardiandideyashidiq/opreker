@@ -51,15 +51,19 @@ fn blake3_hex(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+struct RomfsWalkState {
+    visited: BTreeSet<usize>,
+    count: usize,
+    file_hashes: HashMap<String, String>,
+}
+
 fn walk_count_and_extract(
     data: &[u8],
     first: usize,
     parent_rel: &str,
     out_root: Option<&Path>,
-    visited: &mut BTreeSet<usize>,
-    count: &mut usize,
-    file_hashes: &mut HashMap<String, String>,
+    state: &mut RomfsWalkState,
     depth: usize,
 ) -> Result<()> {
     if depth > 64 {
@@ -70,7 +74,7 @@ fn walk_count_and_extract(
         if !off.is_multiple_of(16) || off + 16 > data.len() {
             bail!("romfs header offset 0x{off:x} out of bounds or unaligned");
         }
-        if !visited.insert(off) {
+        if !state.visited.insert(off) {
             bail!("romfs header cycle detected at 0x{off:x}");
         }
         let next_raw = read_u32_be(data, off);
@@ -82,7 +86,7 @@ fn walk_count_and_extract(
         let (name, name_len) = name_at(data, off + 16)?;
 
         if name != "." && name != ".." && !name.is_empty() {
-            *count += 1;
+            state.count += 1;
             let rel = if parent_rel.is_empty() {
                 name.clone()
             } else {
@@ -95,16 +99,7 @@ fn walk_count_and_extract(
                         fs::create_dir_all(root.join(&rel))?;
                     }
                     if spec != 0 {
-                        walk_count_and_extract(
-                            data,
-                            spec,
-                            &rel,
-                            out_root,
-                            visited,
-                            count,
-                            file_hashes,
-                            depth + 1,
-                        )?;
+                        walk_count_and_extract(data, spec, &rel, out_root, state, depth + 1)?;
                     }
                 }
                 2 => {
@@ -123,7 +118,9 @@ fn walk_count_and_extract(
                         if exec {
                             let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
                         }
-                        file_hashes.insert(format!("romfs/{rel}"), blake3_hex(payload));
+                        state
+                            .file_hashes
+                            .insert(format!("romfs/{rel}"), blake3_hex(payload));
                     }
                 }
                 3 => {
@@ -140,7 +137,9 @@ fn walk_count_and_extract(
                         let target = String::from_utf8_lossy(&data[payload_start..payload_end]);
                         let _ = fs::remove_file(&dst);
                         std::os::unix::fs::symlink(target.as_ref(), &dst)?;
-                        file_hashes.insert(format!("romfs/{rel}"), blake3_hex(target.as_bytes()));
+                        state
+                            .file_hashes
+                            .insert(format!("romfs/{rel}"), blake3_hex(target.as_bytes()));
                     }
                 }
                 0 => {
@@ -170,7 +169,9 @@ fn walk_count_and_extract(
                                     }
                                     let payload = &data[pstart..pstart + tsize];
                                     fs::write(&dst, payload)?;
-                                    file_hashes.insert(format!("romfs/{rel}"), blake3_hex(payload));
+                                    state
+                            .file_hashes
+                            .insert(format!("romfs/{rel}"), blake3_hex(payload));
                                 }
                             }
                             break;
@@ -212,23 +213,12 @@ pub fn inspect_romfs(src: &ImageSource) -> Result<serde_json::Value> {
     src.read_at(0, &mut data)?;
     let (volume_name, declared_size, first) = parse_romfs_root(&data)?;
     let slice = &data[..(declared_size as usize).min(data.len())];
-    let mut visited = BTreeSet::new();
-    let mut entries = 0usize;
-    let mut dummy_hashes = HashMap::new();
-    walk_count_and_extract(
-        slice,
-        first,
-        "",
-        None,
-        &mut visited,
-        &mut entries,
-        &mut dummy_hashes,
-        0,
-    )?;
+    let mut state = RomfsWalkState::default();
+    walk_count_and_extract(slice, first, "", None, &mut state, 0)?;
     serde_json::to_value(RomfsMetadata {
         volume_name,
         declared_size,
-        entries,
+        entries: state.count,
     })
     .context("failed to serialize romfs metadata")
 }
@@ -244,19 +234,10 @@ pub fn unpack_romfs(image_path: &Path, src: &ImageSource, out_dir: &Path) -> Res
     fs::create_dir_all(&config_dir)?;
     fs::create_dir_all(&romfs_dir)?;
 
-    let mut visited = BTreeSet::new();
-    let mut entries = 0usize;
-    let mut file_hashes = HashMap::new();
-    walk_count_and_extract(
-        slice,
-        first,
-        "",
-        Some(&romfs_dir),
-        &mut visited,
-        &mut entries,
-        &mut file_hashes,
-        0,
-    )?;
+    let mut state = RomfsWalkState::default();
+    walk_count_and_extract(slice, first, "", Some(&romfs_dir), &mut state, 0)?;
+    let entries = state.count;
+    let file_hashes = state.file_hashes;
 
     let meta = RomfsMetadata {
         volume_name,
@@ -293,8 +274,8 @@ pub fn unpack_romfs(image_path: &Path, src: &ImageSource, out_dir: &Path) -> Res
 
 fn romfs_word_checksum(buf: &[u8]) -> u32 {
     let mut sum = 0u32;
-    for chunk in buf.chunks_exact(4) {
-        sum = sum.wrapping_add(u32::from_be_bytes(chunk.try_into().unwrap()));
+    for &chunk in buf.as_chunks::<4>().0 {
+        sum = sum.wrapping_add(u32::from_be_bytes(chunk));
     }
     0u32.wrapping_sub(sum)
 }

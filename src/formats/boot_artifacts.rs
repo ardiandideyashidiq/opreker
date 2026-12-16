@@ -84,8 +84,10 @@ fn format_prop_value(val: &[u8]) -> String {
     }
     if val.len().is_multiple_of(4) {
         let cells: Vec<String> = val
-            .chunks_exact(4)
-            .map(|c| format!("0x{:x}", u32::from_be_bytes(c.try_into().unwrap())))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| format!("0x{:x}", u32::from_be_bytes(*c)))
             .collect();
         return format!(" = <{}>", cells.join(" "));
     }

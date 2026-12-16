@@ -165,8 +165,7 @@ impl LkImage {
         Ok(Self { partitions })
     }
 
-    #[allow(clippy::wrong_self_convention)]
-    pub fn to_bytes(&mut self) -> Vec<u8> {
+    pub fn encode_bytes(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         let count = self.partitions.len();
         for (i, part) in self.partitions.iter_mut().enumerate() {
@@ -219,7 +218,9 @@ impl LkImage {
 
 // ── Binary Patch Engine ──────────────────────────────────────────────────────
 
-pub fn default_patches() -> BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>> {
+pub type PatchMap = BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>;
+
+pub fn default_patches() -> PatchMap {
     let mut map = BTreeMap::new();
     map.insert(
         "fastboot".to_string(),
@@ -296,9 +297,7 @@ fn default_mode() -> String {
     "update".to_string()
 }
 
-pub fn load_patches(
-    patches_json: Option<&Path>,
-) -> Result<BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>> {
+pub fn load_patches(patches_json: Option<&Path>) -> Result<PatchMap> {
     let mut base = default_patches();
     let Some(path) = patches_json else {
         return Ok(base);
@@ -756,7 +755,7 @@ pub fn run_lk_patch(image_path: &Path, opts: &LkPatchOptions) -> Result<()> {
             .unwrap_or_else(|| Path::new("."))
             .join(format!("{stem}_patched.img"))
     });
-    let out_bytes = img.to_bytes();
+    let out_bytes = img.encode_bytes();
     fs::write(&out_path, out_bytes)?;
     info!(
         out = %out_path.display(),

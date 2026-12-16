@@ -89,9 +89,9 @@ fn hex_decode(s: &str) -> Result<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(s.len() / 2);
     let bytes = s.as_bytes();
-    for pair in bytes.chunks_exact(2) {
-        let hi = hex_val(pair[0])?;
-        let lo = hex_val(pair[1])?;
+    for &[hi_b, lo_b] in bytes.as_chunks::<2>().0 {
+        let hi = hex_val(hi_b)?;
+        let lo = hex_val(lo_b)?;
         out.push((hi << 4) | lo);
     }
     Ok(out)
@@ -131,10 +131,10 @@ fn compress_zlib(data: &[u8]) -> Result<Vec<u8>> {
         .context("failed to compress zlib logo chunk")
 }
 
-fn parse_chunk_payload(
-    payload: &[u8],
-    chunk_start_index: u32,
-) -> Result<(u32, u32, Vec<Vec<u8>>, Vec<LogoChunkMeta>)> {
+type ParsedLogoPayload = (u32, u32, Vec<Vec<u8>>, Vec<LogoChunkMeta>);
+type ChunkUnpackResult = (String, String, Option<(u32, u32)>);
+
+fn parse_chunk_payload(payload: &[u8], chunk_start_index: u32) -> Result<ParsedLogoPayload> {
     if payload.len() < 8 {
         bail!("logo payload too small for header");
     }
@@ -566,7 +566,7 @@ fn encode_bgra_png(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     for y in 0..h {
         raw_scanlines.push(0); // Filter type 0 (None)
         let row = &bgra[y * w * 4..(y + 1) * w * 4];
-        for px in row.chunks_exact(4) {
+        for px in row.as_chunks::<4>().0 {
             raw_scanlines.push(px[2]); // R
             raw_scanlines.push(px[1]); // G
             raw_scanlines.push(px[0]); // B
@@ -688,14 +688,14 @@ fn decode_png_to_bgra(png: &[u8]) -> Result<Vec<u8>> {
             };
         }
         if bpp == 4 {
-            for px in cur.chunks_exact(4) {
+            for px in cur.as_chunks::<4>().0 {
                 bgra.push(px[2]); // B
                 bgra.push(px[1]); // G
                 bgra.push(px[0]); // R
                 bgra.push(px[3]); // A
             }
         } else {
-            for px in cur.chunks_exact(3) {
+            for px in cur.as_chunks::<3>().0 {
                 bgra.push(px[2]); // B
                 bgra.push(px[1]); // G
                 bgra.push(px[0]); // R
@@ -717,7 +717,7 @@ pub fn unpack_logo(image_path: &Path, src: &ImageSource, out_dir: &Path) -> Resu
     fs::create_dir_all(&logo_dir)?;
 
     let dims = detect_logo_dimensions(&parsed.chunk_raws);
-    let chunk_results: Vec<(String, String, Option<(u32, u32)>)> = parsed
+    let chunk_results: Vec<ChunkUnpackResult> = parsed
         .chunk_raws
         .par_iter()
         .enumerate()

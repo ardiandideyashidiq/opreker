@@ -1,5 +1,3 @@
-#![allow(clippy::chunks_exact_to_as_chunks, clippy::type_complexity)]
-
 mod cli;
 mod core;
 mod device;

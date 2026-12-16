@@ -285,7 +285,9 @@ const fn align4(x: usize) -> usize {
     (x + 3) & !3
 }
 
-pub fn parse_cpio(data: &[u8]) -> Result<(CpioManifest, Vec<(String, Vec<u8>)>)> {
+pub type ParsedCpio = (CpioManifest, Vec<(String, Vec<u8>)>);
+
+pub fn parse_cpio(data: &[u8]) -> Result<ParsedCpio> {
     let mut entries = Vec::new();
     let mut payloads = Vec::new();
     let mut pos = 0usize;

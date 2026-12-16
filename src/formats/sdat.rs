@@ -31,11 +31,11 @@ fn parse_rangeset(spec: &str) -> Result<Vec<(u64, u64)>> {
         bail!("invalid rangeset '{spec}'");
     }
     let mut ranges = Vec::with_capacity(count / 2);
-    for pair in nums[1..].chunks_exact(2) {
-        if pair[1] < pair[0] {
-            bail!("invalid range {}..{} in '{spec}'", pair[0], pair[1]);
+    for &[start, end] in nums[1..].as_chunks::<2>().0 {
+        if end < start {
+            bail!("invalid range {start}..{end} in '{spec}'");
         }
-        ranges.push((pair[0], pair[1]));
+        ranges.push((start, end));
     }
     Ok(ranges)
 }

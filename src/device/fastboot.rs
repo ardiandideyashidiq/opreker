@@ -11,14 +11,10 @@ const FASTBOOT_SUBCLASS: u8 = 0x42;
 const FASTBOOT_PROTOCOL: u8 = 0x03;
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct FastbootDeviceInfo {
     pub serial: String,
     pub vendor_id: u16,
     pub product_id: u16,
-    pub interface_num: u8,
-    pub ep_in: u8,
-    pub ep_out: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,27 +83,22 @@ fn find_fastboot_interface(dev: &DeviceInfo) -> Option<(u8, u8, u8)> {
 pub fn list_fastboot_devices() -> Result<Vec<FastbootDeviceInfo>> {
     let mut out = Vec::new();
     for dev in nusb::list_devices().wait()? {
-        if let Some((iface_num, ep_in, ep_out)) = find_fastboot_interface(&dev) {
+        if find_fastboot_interface(&dev).is_some() {
             let serial = dev.serial_number().unwrap_or("unknown").to_string();
             out.push(FastbootDeviceInfo {
                 serial,
                 vendor_id: dev.vendor_id(),
                 product_id: dev.product_id(),
-                interface_num: iface_num,
-                ep_in,
-                ep_out,
             });
         }
     }
     Ok(out)
 }
 
-#[allow(dead_code)]
 pub struct FastbootClient {
     _interface: Interface,
     writer: nusb::io::EndpointWrite<Bulk>,
     reader: nusb::io::EndpointRead<Bulk>,
-    pub serial: String,
 }
 
 impl FastbootClient {
@@ -131,7 +122,6 @@ impl FastbootClient {
                     _interface: interface,
                     writer,
                     reader,
-                    serial,
                 });
             }
         }

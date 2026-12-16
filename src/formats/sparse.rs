@@ -419,126 +419,6 @@ pub(crate) fn read_u64_le(buf: &[u8], off: usize) -> u64 {
     ])
 }
 
-#[cfg(test)]
-#[allow(clippy::items_after_test_module)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn make_temp_file(bytes: &[u8]) -> (std::path::PathBuf, File) {
-        let mut path = std::env::temp_dir();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        path.push(format!(
-            "opreker_sparse_test_{nanos}_{}.bin",
-            std::process::id()
-        ));
-        {
-            let mut f = File::create(&path).unwrap();
-            f.write_all(bytes).unwrap();
-        }
-        let f = File::open(&path).unwrap();
-        (path, f)
-    }
-
-    #[test]
-    fn sparse_raw_fill_dont_care_and_bounds() {
-        let mut img = Vec::new();
-        img.extend_from_slice(&SPARSE_HEADER_MAGIC.to_le_bytes());
-        img.extend_from_slice(&1u16.to_le_bytes());
-        img.extend_from_slice(&0u16.to_le_bytes());
-        img.extend_from_slice(&28u16.to_le_bytes());
-        img.extend_from_slice(&12u16.to_le_bytes());
-        img.extend_from_slice(&4096u32.to_le_bytes());
-        img.extend_from_slice(&3u32.to_le_bytes());
-        img.extend_from_slice(&3u32.to_le_bytes());
-        img.extend_from_slice(&0u32.to_le_bytes());
-
-        // Chunk 0: RAW, 1 block
-        img.extend_from_slice(&CHUNK_TYPE_RAW.to_le_bytes());
-        img.extend_from_slice(&0u16.to_le_bytes());
-        img.extend_from_slice(&1u32.to_le_bytes());
-        img.extend_from_slice(&(12 + 4096u32).to_le_bytes());
-        img.extend(std::iter::repeat_n(0xAAu8, 4096));
-
-        // Chunk 1: FILL, 1 block
-        img.extend_from_slice(&CHUNK_TYPE_FILL.to_le_bytes());
-        img.extend_from_slice(&0u16.to_le_bytes());
-        img.extend_from_slice(&1u32.to_le_bytes());
-        img.extend_from_slice(&(12 + 4u32).to_le_bytes());
-        img.extend_from_slice(&0x1122_3344u32.to_le_bytes());
-
-        // Chunk 2: DONT_CARE, 1 block
-        img.extend_from_slice(&CHUNK_TYPE_DONT_CARE.to_le_bytes());
-        img.extend_from_slice(&0u16.to_le_bytes());
-        img.extend_from_slice(&1u32.to_le_bytes());
-        img.extend_from_slice(&12u32.to_le_bytes());
-
-        let (path, file) = make_temp_file(&img);
-        let src = ImageSource::open(&file).unwrap();
-        assert!(src.is_sparse());
-        assert_eq!(src.len(), 3 * 4096);
-        assert_eq!(src.chunk_count(), 3);
-
-        let mut buf = vec![0u8; 4100];
-        src.read_at(4092, &mut buf).unwrap();
-        assert_eq!(&buf[..4], &[0xAA; 4]);
-        assert_eq!(&buf[4..8], &0x1122_3344u32.to_le_bytes());
-
-        let mut zero_buf = vec![0xFFu8; 4096];
-        src.read_at(8192, &mut zero_buf).unwrap();
-        assert!(zero_buf.iter().all(|&b| b == 0));
-
-        assert!(src.read_at(3 * 4096, &mut [0u8; 1]).is_err());
-        drop(src);
-        drop(file);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn img2simg_simg2img_and_split_sparse_roundtrip() {
-        let work = std::env::temp_dir().join(format!("opreker_sparse_rt_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&work);
-        std::fs::create_dir_all(&work).unwrap();
-
-        let mut raw = vec![0u8; 4096 * 6];
-        raw[0..4096].fill(0x11);
-        raw[4096..8192].fill(0x22);
-        // 8192..16384 zeros (DONT_CARE)
-        for (i, b) in raw[16384..24576].iter_mut().enumerate() {
-            *b = (i % 251) as u8;
-        }
-        let raw_path = work.join("raw.img");
-        std::fs::write(&raw_path, &raw).unwrap();
-
-        let sparse_path = work.join("out.simg");
-        run_img2simg(&raw_path, &sparse_path, 4096).unwrap();
-
-        let restored_path = work.join("restored.img");
-        run_simg2img(&sparse_path, &restored_path).unwrap();
-        assert_eq!(std::fs::read(&restored_path).unwrap(), raw);
-
-        let chunks_dir = work.join("chunks");
-        let chunks = run_split_sparse(&raw_path, &chunks_dir, 10000, Some("super")).unwrap();
-        assert!(chunks.len() >= 2);
-        let mut combined = Vec::new();
-        for c in &chunks {
-            let cf = File::open(c).unwrap();
-            let cs = ImageSource::open(&cf).unwrap();
-            assert!(cs.is_sparse());
-            let mut part = vec![0u8; cs.len() as usize];
-            cs.read_at(0, &mut part).unwrap();
-            combined.extend_from_slice(&part);
-        }
-        assert_eq!(combined, raw);
-
-        let _ = std::fs::remove_dir_all(&work);
-    }
-}
-
 /// Writes a single `ImageChunk` (`Raw`, `Fill`, or `Zero`) to `writer`.
 pub fn write_chunk<W: std::io::Write>(writer: &mut W, chunk: ImageChunk<'_>) -> Result<()> {
     static ZEROS: [u8; 65536] = [0u8; 65536];
@@ -690,8 +570,9 @@ fn write_sparse_slice(
                 pending = PendingChunk::DontCare { blocks: 1 };
             }
         } else {
-            let first4 = u32::from_le_bytes(blk_buf[0..4].try_into().unwrap());
-            let is_fill = blk_buf.chunks_exact(4).all(|c| c == &blk_buf[0..4]);
+            let first4_bytes: [u8; 4] = blk_buf[0..4].try_into().unwrap();
+            let first4 = u32::from_le_bytes(first4_bytes);
+            let is_fill = blk_buf.as_chunks::<4>().0.iter().all(|c| *c == first4_bytes);
             if is_fill {
                 if let PendingChunk::Fill { val, blocks } = &mut pending
                     && *val == first4
@@ -782,3 +663,123 @@ pub fn run_split_sparse(
     }
     Ok(out_files)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_file(bytes: &[u8]) -> (std::path::PathBuf, File) {
+        let mut path = std::env::temp_dir();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        path.push(format!(
+            "opreker_sparse_test_{nanos}_{}.bin",
+            std::process::id()
+        ));
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(bytes).unwrap();
+        }
+        let f = File::open(&path).unwrap();
+        (path, f)
+    }
+
+    #[test]
+    fn sparse_raw_fill_dont_care_and_bounds() {
+        let mut img = Vec::new();
+        img.extend_from_slice(&SPARSE_HEADER_MAGIC.to_le_bytes());
+        img.extend_from_slice(&1u16.to_le_bytes());
+        img.extend_from_slice(&0u16.to_le_bytes());
+        img.extend_from_slice(&28u16.to_le_bytes());
+        img.extend_from_slice(&12u16.to_le_bytes());
+        img.extend_from_slice(&4096u32.to_le_bytes());
+        img.extend_from_slice(&3u32.to_le_bytes());
+        img.extend_from_slice(&3u32.to_le_bytes());
+        img.extend_from_slice(&0u32.to_le_bytes());
+
+        // Chunk 0: RAW, 1 block
+        img.extend_from_slice(&CHUNK_TYPE_RAW.to_le_bytes());
+        img.extend_from_slice(&0u16.to_le_bytes());
+        img.extend_from_slice(&1u32.to_le_bytes());
+        img.extend_from_slice(&(12 + 4096u32).to_le_bytes());
+        img.extend(std::iter::repeat_n(0xAAu8, 4096));
+
+        // Chunk 1: FILL, 1 block
+        img.extend_from_slice(&CHUNK_TYPE_FILL.to_le_bytes());
+        img.extend_from_slice(&0u16.to_le_bytes());
+        img.extend_from_slice(&1u32.to_le_bytes());
+        img.extend_from_slice(&(12 + 4u32).to_le_bytes());
+        img.extend_from_slice(&0x1122_3344u32.to_le_bytes());
+
+        // Chunk 2: DONT_CARE, 1 block
+        img.extend_from_slice(&CHUNK_TYPE_DONT_CARE.to_le_bytes());
+        img.extend_from_slice(&0u16.to_le_bytes());
+        img.extend_from_slice(&1u32.to_le_bytes());
+        img.extend_from_slice(&12u32.to_le_bytes());
+
+        let (path, file) = make_temp_file(&img);
+        let src = ImageSource::open(&file).unwrap();
+        assert!(src.is_sparse());
+        assert_eq!(src.len(), 3 * 4096);
+        assert_eq!(src.chunk_count(), 3);
+
+        let mut buf = vec![0u8; 4100];
+        src.read_at(4092, &mut buf).unwrap();
+        assert_eq!(&buf[..4], &[0xAA; 4]);
+        assert_eq!(&buf[4..8], &0x1122_3344u32.to_le_bytes());
+
+        let mut zero_buf = vec![0xFFu8; 4096];
+        src.read_at(8192, &mut zero_buf).unwrap();
+        assert!(zero_buf.iter().all(|&b| b == 0));
+
+        assert!(src.read_at(3 * 4096, &mut [0u8; 1]).is_err());
+        drop(src);
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn img2simg_simg2img_and_split_sparse_roundtrip() {
+        let work = std::env::temp_dir().join(format!("opreker_sparse_rt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+
+        let mut raw = vec![0u8; 4096 * 6];
+        raw[0..4096].fill(0x11);
+        raw[4096..8192].fill(0x22);
+        // 8192..16384 zeros (DONT_CARE)
+        for (i, b) in raw[16384..24576].iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let raw_path = work.join("raw.img");
+        std::fs::write(&raw_path, &raw).unwrap();
+
+        let sparse_path = work.join("out.simg");
+        run_img2simg(&raw_path, &sparse_path, 4096).unwrap();
+
+        let restored_path = work.join("restored.img");
+        run_simg2img(&sparse_path, &restored_path).unwrap();
+        assert_eq!(std::fs::read(&restored_path).unwrap(), raw);
+
+        let chunks_dir = work.join("chunks");
+        let chunks = run_split_sparse(&raw_path, &chunks_dir, 10000, Some("super")).unwrap();
+        assert!(chunks.len() >= 2);
+        let mut combined = Vec::new();
+        for c in &chunks {
+            let cf = File::open(c).unwrap();
+            let cs = ImageSource::open(&cf).unwrap();
+            assert!(cs.is_sparse());
+            let mut part = vec![0u8; cs.len() as usize];
+            cs.read_at(0, &mut part).unwrap();
+            combined.extend_from_slice(&part);
+        }
+        assert_eq!(combined, raw);
+
+        let _ = std::fs::remove_dir_all(&work);
+    }
+}
+

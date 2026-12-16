@@ -73,7 +73,7 @@ fn hex_to_16(hex: &str) -> Result<[u8; 16]> {
 fn decrypt_ecb_blocks(key: &[u8; 16], data: &mut [u8]) -> Result<()> {
     let mut dec = ecb::Decryptor::<Aes128>::new_from_slice(key)
         .map_err(|e| anyhow::anyhow!("AES key init failed: {e}"))?;
-    for chunk in data.chunks_exact_mut(16) {
+    for chunk in data.as_chunks_mut::<16>().0 {
         let block = GenericArray::from_mut_slice(chunk);
         dec.decrypt_block_mut(block);
     }
@@ -204,7 +204,7 @@ mod tests {
 
         let key = hex_to_16(OZIP_KEYS[0]).unwrap();
         let mut enc = ecb::Encryptor::<Aes128>::new_from_slice(&key).unwrap();
-        for chunk in padded.chunks_exact_mut(16) {
+        for chunk in padded.as_chunks_mut::<16>().0 {
             enc.encrypt_block_mut(GenericArray::from_mut_slice(chunk));
         }
 

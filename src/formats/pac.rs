@@ -50,8 +50,8 @@ fn crc16_ibm(data: &[u8], mut crc: u16) -> u16 {
 
 fn decode_utf16le_z(bytes: &[u8]) -> String {
     let mut units = Vec::new();
-    for pair in bytes.chunks_exact(2) {
-        let u = u16::from_le_bytes([pair[0], pair[1]]);
+    for &pair in bytes.as_chunks::<2>().0 {
+        let u = u16::from_le_bytes(pair);
         if u == 0 {
             break;
         }
