@@ -2,13 +2,13 @@ use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::Read;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
 const FICLONE_IOCTL: u64 = 0x4004_9409;
 const MMAP_HASH_THRESHOLD: u64 = 128 * 1024;
+#[cfg(target_os = "linux")]
 const COPY_RANGE_CHUNK: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,11 +41,45 @@ pub struct PartitionBaseline {
 }
 
 fn is_same_inode(a: &Path, b: &Path) -> Result<bool> {
-    let Ok(mb) = fs::metadata(b) else {
-        return Ok(false);
-    };
-    let ma = fs::metadata(a)?;
-    Ok(ma.dev() == mb.dev() && ma.ino() == mb.ino())
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(mb) = fs::metadata(b) else {
+            return Ok(false);
+        };
+        let ma = fs::metadata(a)?;
+        Ok(ma.dev() == mb.dev() && ma.ino() == mb.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let Ok(cb) = fs::canonicalize(b) else {
+            return Ok(false);
+        };
+        let Ok(ca) = fs::canonicalize(a) else {
+            return Ok(false);
+        };
+        Ok(ca == cb)
+    }
+}
+
+fn try_ficlone(src_file: &File, dst_file: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let rc = unsafe {
+            libc::ioctl(
+                dst_file.as_raw_fd(),
+                FICLONE_IOCTL as libc::Ioctl,
+                src_file.as_raw_fd(),
+            )
+        };
+        rc == 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (src_file, dst_file);
+        false
+    }
 }
 
 pub fn save_baseline_image_and_hash(src: &Path, dst: &Path) -> Result<(String, u64)> {
@@ -61,14 +95,7 @@ pub fn save_baseline_image_and_hash(src: &Path, dst: &Path) -> Result<(String, u
     // 1. Try zero-copy CoW reflink (Btrfs/XFS/bcachefs).
     let src_file = File::open(src).with_context(|| format!("failed to open {}", src.display()))?;
     if let Ok(dst_file) = File::create(dst) {
-        let cloned = unsafe {
-            libc::ioctl(
-                dst_file.as_raw_fd(),
-                FICLONE_IOCTL as libc::Ioctl,
-                src_file.as_raw_fd(),
-            )
-        } == 0;
-        if cloned {
+        if try_ficlone(&src_file, &dst_file) {
             let hash = sha256_file(src)?;
             return Ok((hash, len));
         }
@@ -120,14 +147,7 @@ pub fn copy_file_fast_verified(
     let dst_file =
         File::create(dst).with_context(|| format!("failed to create {}", dst.display()))?;
 
-    let cloned = unsafe {
-        libc::ioctl(
-            dst_file.as_raw_fd(),
-            FICLONE_IOCTL as libc::Ioctl,
-            src_file.as_raw_fd(),
-        )
-    } == 0;
-    if cloned {
+    if try_ficlone(&src_file, &dst_file) {
         return Ok(());
     }
 
@@ -140,55 +160,70 @@ fn copy_file_range_all(src: &File, dst: &File, total_len: u64) -> Result<()> {
         return Ok(());
     }
 
-    let src_fd = src.as_raw_fd();
-    let dst_fd = dst.as_raw_fd();
-    let mut off_in = 0i64;
-    let mut off_out = 0i64;
-    let mut rem = total_len as usize;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let src_fd = src.as_raw_fd();
+        let dst_fd = dst.as_raw_fd();
+        let mut off_in = 0i64;
+        let mut off_out = 0i64;
+        let mut rem = total_len as usize;
 
-    while rem > 0 {
-        let chunk = rem.min(COPY_RANGE_CHUNK);
-        let n =
-            unsafe { libc::copy_file_range(src_fd, &mut off_in, dst_fd, &mut off_out, chunk, 0) };
-        if n > 0 {
-            rem -= n as usize;
-        } else if n == 0 {
-            break;
-        } else {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            if rem >= 16 * 1024 * 1024 && off_in == 0 {
-                // Fallback to parallel mmap + write_all_at if copy_file_range is unsupported.
-                // SAFETY: `src` is opened read-only and not mutated during repack.
-                if let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(src) } {
-                    dst.set_len(total_len)?;
-                    let _ = unsafe {
-                        libc::posix_fallocate(dst.as_raw_fd(), 0, total_len as libc::off_t)
-                    };
-                    use std::os::unix::fs::FileExt;
-                    const CHUNK: usize = 4 * 1024 * 1024;
-                    mmap.par_chunks(CHUNK).enumerate().try_for_each(
-                        |(idx, chunk)| -> Result<()> {
-                            let off = (idx * CHUNK) as u64;
-                            dst.write_all_at(chunk, off)?;
-                            Ok(())
-                        },
-                    )?;
-                    return Ok(());
+        while rem > 0 {
+            let chunk = rem.min(COPY_RANGE_CHUNK);
+            let n = unsafe {
+                libc::copy_file_range(src_fd, &mut off_in, dst_fd, &mut off_out, chunk, 0)
+            };
+            if n > 0 {
+                rem -= n as usize;
+            } else if n == 0 {
+                break;
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
                 }
+                if rem >= 16 * 1024 * 1024 && off_in == 0 {
+                    // Fallback to parallel mmap + write_all_at if copy_file_range is unsupported.
+                    // SAFETY: `src` is opened read-only and not mutated during repack.
+                    if let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(src) } {
+                        dst.set_len(total_len)?;
+                        let _ = unsafe {
+                            libc::posix_fallocate(dst.as_raw_fd(), 0, total_len as libc::off_t)
+                        };
+                        use std::os::unix::fs::FileExt;
+                        const CHUNK: usize = 4 * 1024 * 1024;
+                        mmap.par_chunks(CHUNK).enumerate().try_for_each(
+                            |(idx, chunk)| -> Result<()> {
+                                let off = (idx * CHUNK) as u64;
+                                dst.write_all_at(chunk, off)?;
+                                Ok(())
+                            },
+                        )?;
+                        return Ok(());
+                    }
+                }
+                let mut s = src.try_clone()?;
+                let mut d = dst.try_clone()?;
+                s.seek(std::io::SeekFrom::Start(off_in as u64))?;
+                d.seek(std::io::SeekFrom::Start(off_out as u64))?;
+                std::io::copy(&mut s, &mut d)?;
+                return Ok(());
             }
-            let mut s = src.try_clone()?;
-            let mut d = dst.try_clone()?;
-            use std::io::Seek;
-            s.seek(std::io::SeekFrom::Start(off_in as u64))?;
-            d.seek(std::io::SeekFrom::Start(off_out as u64))?;
-            std::io::copy(&mut s, &mut d)?;
-            return Ok(());
         }
+        Ok(())
     }
-    Ok(())
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = total_len;
+        let mut s = src.try_clone()?;
+        let mut d = dst.try_clone()?;
+        s.seek(std::io::SeekFrom::Start(0))?;
+        d.seek(std::io::SeekFrom::Start(0))?;
+        std::io::copy(&mut s, &mut d)?;
+        Ok(())
+    }
 }
 
 /// Fast cryptographic hash (BLAKE3 with parallel mmap for large files).
@@ -419,7 +454,9 @@ pub fn compute_dir_fingerprint(dir: &Path) -> Result<String> {
         .par_iter()
         .map(|(rel, path, meta)| -> Result<[u8; 32]> {
             let mut h = blake3::Hasher::new();
-            let mode = meta.permissions().mode() & 0o7777;
+            let mode = crate::util::posix::file_mode(meta)
+                .map(|m| m & 0o7777)
+                .unwrap_or_else(|| if meta.is_dir() { 0o755 } else { 0o644 });
             if meta.is_dir() {
                 h.update(b"D");
                 h.update(rel);
@@ -477,7 +514,8 @@ mod tests {
         let dir = temp_dir("opreker_fp_test");
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::write(dir.join("sub/a.txt"), b"hello").unwrap();
-        std::os::unix::fs::symlink("a.txt", dir.join("sub/link")).unwrap();
+        #[cfg(unix)]
+        crate::util::posix::symlink_file_or_dir(Path::new("a.txt"), &dir.join("sub/link")).unwrap();
 
         let fp0 = compute_dir_fingerprint(&dir).unwrap();
         assert_eq!(fp0, compute_dir_fingerprint(&dir).unwrap());
@@ -489,17 +527,22 @@ mod tests {
         fs::write(dir.join("sub/a.txt"), b"hello").unwrap();
         assert_eq!(fp0, compute_dir_fingerprint(&dir).unwrap());
 
-        fs::set_permissions(dir.join("sub/a.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+        crate::util::posix::set_mode(&dir.join("sub/a.txt"), 0o755).unwrap();
+        #[cfg(unix)]
         assert_ne!(fp0, compute_dir_fingerprint(&dir).unwrap());
-        fs::set_permissions(dir.join("sub/a.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+        crate::util::posix::set_mode(&dir.join("sub/a.txt"), 0o644).unwrap();
 
         fs::write(dir.join("sub/b.txt"), b"").unwrap();
         assert_ne!(fp0, compute_dir_fingerprint(&dir).unwrap());
         fs::remove_file(dir.join("sub/b.txt")).unwrap();
 
-        fs::remove_file(dir.join("sub/link")).unwrap();
-        std::os::unix::fs::symlink("other.txt", dir.join("sub/link")).unwrap();
-        assert_ne!(fp0, compute_dir_fingerprint(&dir).unwrap());
+        #[cfg(unix)]
+        {
+            fs::remove_file(dir.join("sub/link")).unwrap();
+            crate::util::posix::symlink_file_or_dir(Path::new("other.txt"), &dir.join("sub/link"))
+                .unwrap();
+            assert_ne!(fp0, compute_dir_fingerprint(&dir).unwrap());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

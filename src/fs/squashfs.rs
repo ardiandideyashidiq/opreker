@@ -83,8 +83,7 @@ pub fn unpack_squashfs(image_path: &Path, src: &ImageSource, out_dir: &Path) -> 
                     fs::create_dir_all(parent)?;
                 }
                 let _ = fs::remove_file(&dest);
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(&sym.link, &dest)?;
+                crate::util::posix::symlink_file_or_dir(Path::new(&sym.link), &dest)?;
             }
             _ => {}
         }

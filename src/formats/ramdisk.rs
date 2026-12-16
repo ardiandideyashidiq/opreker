@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 const LZ4_LEGACY_MAGIC: u32 = 0x184C_2102;
@@ -377,7 +376,7 @@ pub fn extract_cpio(data: &[u8], out_dir: &Path) -> Result<(CpioManifest, Ramdis
         match ftype {
             S_IFDIR => {
                 fs::create_dir_all(&dest)?;
-                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(entry.mode & 0o7777));
+                let _ = crate::util::posix::set_mode(&dest, entry.mode & 0o7777);
             }
             S_IFLNK => {
                 if let Some(parent) = dest.parent() {
@@ -391,7 +390,7 @@ pub fn extract_cpio(data: &[u8], out_dir: &Path) -> Result<(CpioManifest, Ramdis
                         fs::remove_file(&dest)?;
                     }
                 }
-                std::os::unix::fs::symlink(target, &dest)
+                crate::util::posix::symlink_file_or_dir(Path::new(target), &dest)
                     .with_context(|| format!("failed to create symlink {}", dest.display()))?;
             }
             S_IFREG => {
@@ -412,7 +411,7 @@ pub fn extract_cpio(data: &[u8], out_dir: &Path) -> Result<(CpioManifest, Ramdis
                         seen_ino.entry(entry.ino).or_insert_with(|| dest.clone());
                     }
                 }
-                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(entry.mode & 0o7777));
+                let _ = crate::util::posix::set_mode(&dest, entry.mode & 0o7777);
             }
             _ => {
                 // Device nodes and FIFOs are recorded in the manifest only; creating
@@ -545,7 +544,15 @@ fn walk_extra_entries(
             } else {
                 0
             };
-            let perms = meta.permissions().mode() & 0o7777;
+            let perms = crate::util::posix::file_mode(&meta)
+                .map(|m| m & 0o7777)
+                .unwrap_or_else(|| if meta.is_dir() { 0o755 } else { 0o644 });
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as u32)
+                .unwrap_or(0);
             entries.push(CpioEntry {
                 path: rel.clone(),
                 ino: *next_ino,
@@ -553,7 +560,7 @@ fn walk_extra_entries(
                 uid: 0,
                 gid: 0,
                 nlink: 1,
-                mtime: meta.mtime() as u32,
+                mtime,
                 devmajor: 0,
                 devminor: 0,
                 rdevmajor: 0,
@@ -755,7 +762,7 @@ mod tests {
         fs::create_dir_all(src.join("etc")).unwrap();
         fs::write(src.join("init"), b"hello").unwrap();
         fs::write(src.join("etc/config"), b"x=1\n").unwrap();
-        std::os::unix::fs::symlink("/init", src.join("sbin")).unwrap();
+        crate::util::posix::symlink_file_or_dir(Path::new("/init"), &src.join("sbin")).unwrap();
 
         let manifest = CpioManifest {
             format: "newc".to_string(),

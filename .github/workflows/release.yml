@@ -76,16 +76,6 @@ jobs:
             target: aarch64-pc-windows-msvc
             tauri_args: "--target aarch64-pc-windows-msvc"
             os_type: windows
-          - label: macos-arm64
-            platform: macos-latest
-            target: aarch64-apple-darwin
-            tauri_args: "--target aarch64-apple-darwin"
-            os_type: unix
-          - label: macos-x86_64
-            platform: macos-latest
-            target: x86_64-apple-darwin
-            tauri_args: "--target x86_64-apple-darwin"
-            os_type: unix
 
     runs-on: ${{ matrix.platform }}
 

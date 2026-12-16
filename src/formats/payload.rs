@@ -5,8 +5,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{self, Read};
-use std::os::unix::fs::FileExt;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -284,8 +283,7 @@ impl<'a> DstSink<'a> {
             let avail = (len - self.offset_in_extent) as usize;
             let take = avail.min(data.len());
             if start != u64::MAX {
-                self.file
-                    .write_all_at(&data[..take], start + self.offset_in_extent)?;
+                write_all_at_offset(self.file, &data[..take], start + self.offset_in_extent)?;
             }
             self.offset_in_extent += take as u64;
             self.written += take as u64;
@@ -306,6 +304,35 @@ impl<'a> DstSink<'a> {
         } else if self.written > expected {
             bail!("operation wrote more bytes than its destination extents");
         }
+        Ok(())
+    }
+}
+
+fn write_all_at_offset(file: &File, mut buf: &[u8], mut offset: u64) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(buf, offset)?;
+        let _ = (&mut buf, &mut offset);
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            let n = file.seek_write(buf, offset)?;
+            if n == 0 {
+                bail!("unexpected zero-byte write");
+            }
+            buf = &buf[n..];
+            offset += n as u64;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        (&*file).seek(SeekFrom::Start(offset))?;
+        (&*file).write_all(buf)?;
         Ok(())
     }
 }
@@ -334,7 +361,8 @@ fn zero_range(file: &File, offset: u64, len: u64) -> Result<()> {
     let mut rem = len;
     while rem > 0 {
         let take = rem.min(ZERO.len() as u64) as usize;
-        file.write_all_at(&ZERO[..take], off)?;
+        (&*file).seek(SeekFrom::Start(off))?;
+        (&*file).write_all(&ZERO[..take])?;
         off += take as u64;
         rem -= take as u64;
     }

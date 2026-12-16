@@ -29,7 +29,6 @@ clap = { version = "4.6.10", features = ["derive"] }
 crc32fast = "1"
 ecb = "0.1"
 flate2 = "1.1.11"
-fuser = "0.20.0"
 indicatif = "0.18.6"
 libc = "0.2.191"
 lz4_flex = "0.14.2"
@@ -52,6 +51,9 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs", "bzip2-rs", "zstd-rs", "aes-crypto", "time"] }
 zstd = "0.14.5"
 
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = "0.20.0"
 
 [profile.release]
 opt-level = "s"

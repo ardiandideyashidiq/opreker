@@ -16,7 +16,6 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tracing::{info, warn};
@@ -824,6 +823,22 @@ pub(crate) fn collect_entries_from_dir(
     Ok(out)
 }
 
+fn meta_mtime(meta: &fs::Metadata) -> (u64, u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.mtime().max(0) as u64, meta.mtime_nsec().max(0) as u32)
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0))
+    }
+}
+
 fn collect_new_entries(
     root: &Path,
     dir: &Path,
@@ -844,7 +859,9 @@ fn collect_new_entries(
             .into_owned();
         let meta = fs::symlink_metadata(&path)?;
         if !seen.contains(&rel) {
-            let perm = (meta.permissions().mode() as u16) & 0o7777;
+            let perm = crate::util::posix::file_mode(&meta)
+                .map(|m| (m as u16) & 0o7777)
+                .unwrap_or(0o644);
             let mode = if meta.is_dir() {
                 S_IFDIR | perm
             } else if meta.is_symlink() {
@@ -870,8 +887,8 @@ fn collect_new_entries(
                 uid: def_uid,
                 gid: def_gid,
                 size: meta.len(),
-                mtime: meta.mtime().max(0) as u64,
-                mtime_nsec: meta.mtime_nsec().max(0) as u32,
+                mtime: meta_mtime(&meta).0,
+                mtime_nsec: meta_mtime(&meta).1,
                 rdev: None,
                 symlink_target,
                 hardlink_target: None,
@@ -1183,8 +1200,9 @@ fn build_erofs_from_overlay(
         let payload = if let Some(md) = delta_md {
             let delta_entry = part_delta.join(&orig_m.path);
             m.hardlink_target = None;
-            m.mtime = md.mtime().max(0) as u64;
-            m.mtime_nsec = md.mtime_nsec().max(0) as u32;
+            let (mtime, mtime_nsec) = meta_mtime(&md);
+            m.mtime = mtime;
+            m.mtime_nsec = mtime_nsec;
             if md.is_dir() {
                 m.mode = S_IFDIR | (m.mode & 0o7777);
                 ErofsPayload::None
@@ -1267,7 +1285,11 @@ fn collect_delta_new_entries(
                 .get(&DeltaMetadata::key(part_name, &rel));
             let perm = ov
                 .and_then(|o| o.mode)
-                .unwrap_or_else(|| (meta.permissions().mode() as u16) & 0o7777);
+                .unwrap_or_else(|| {
+                    crate::util::posix::file_mode(&meta)
+                        .map(|m| (m as u16) & 0o7777)
+                        .unwrap_or(0o644)
+                });
             let (def_uid, def_gid) = default_android_owner(&rel);
             let uid = ov.and_then(|o| o.uid).unwrap_or(def_uid);
             let gid = ov.and_then(|o| o.gid).unwrap_or(def_gid);
@@ -1301,8 +1323,8 @@ fn collect_delta_new_entries(
                     uid,
                     gid,
                     size: meta.len(),
-                    mtime: meta.mtime().max(0) as u64,
-                    mtime_nsec: meta.mtime_nsec().max(0) as u32,
+                    mtime: meta_mtime(&meta).0,
+                    mtime_nsec: meta_mtime(&meta).1,
                     rdev: None,
                     symlink_target,
                     hardlink_target: None,

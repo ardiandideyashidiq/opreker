@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1152,7 +1154,10 @@ impl<'a> ErofsVolume<'a> {
         );
 
         // Extract all non-hardlink regular files, symlinks, and special files in parallel.
+        #[cfg(unix)]
         let is_root = unsafe { libc::geteuid() == 0 };
+        #[cfg(not(unix))]
+        let is_root = false;
         let do_chown = is_root;
         let do_xattrs = is_root || apply_xattrs;
         let progress = AtomicUsize::new(0);
@@ -1196,22 +1201,17 @@ impl<'a> ErofsVolume<'a> {
                     }
                     S_IFREG => {
                         let mode = (entry.inode.mode & 0o7777) as u32;
-                        let mut file = match OpenOptions::new()
-                            .write(true)
-                            .create(true)
-                            .truncate(true)
-                            .mode(mode)
-                            .open(&full_path)
-                        {
+                        let mut opts = OpenOptions::new();
+                        opts.write(true).create(true).truncate(true);
+                        #[cfg(unix)]
+                        opts.mode(mode);
+                        #[cfg(not(unix))]
+                        let _ = mode;
+                        let mut file = match opts.open(&full_path) {
                             Ok(f) => f,
                             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                                 let _ = fs::remove_file(&full_path);
-                                OpenOptions::new()
-                                    .write(true)
-                                    .create(true)
-                                    .truncate(true)
-                                    .mode(mode)
-                                    .open(&full_path)?
+                                opts.open(&full_path)?
                             }
                             Err(e) => return Err(e.into()),
                         };
@@ -1232,7 +1232,7 @@ impl<'a> ErofsVolume<'a> {
                         )?;
                         let target = String::from_utf8_lossy(&bufs.data).into_owned();
                         let _ = fs::remove_file(&full_path);
-                        std::os::unix::fs::symlink(&target, &full_path)?;
+                        crate::util::posix::symlink_file_or_dir(Path::new(&target), &full_path)?;
                         symlink_target = Some(target);
                         apply_symlink_metadata(
                             &full_path,
@@ -1607,26 +1607,34 @@ fn apply_fd_metadata(
     do_chown: bool,
     do_xattrs: bool,
 ) {
-    let fd = file.as_raw_fd();
-    unsafe {
-        libc::fchmod(fd, (inode.mode & 0o7777) as libc::mode_t);
-        if do_chown {
-            libc::fchown(fd, inode.uid, inode.gid);
-        }
-        if do_xattrs {
-            for x in xattrs {
-                if let Ok(cname) = std::ffi::CString::new(x.name.as_str()) {
-                    libc::fsetxattr(
-                        fd,
-                        cname.as_ptr(),
-                        x.raw_value.as_ptr().cast(),
-                        x.raw_value.len(),
-                        0,
-                    );
+    #[cfg(unix)]
+    {
+        let fd = file.as_raw_fd();
+        unsafe {
+            libc::fchmod(fd, (inode.mode & 0o7777) as libc::mode_t);
+            if do_chown {
+                libc::fchown(fd, inode.uid, inode.gid);
+            }
+            #[cfg(target_os = "linux")]
+            if do_xattrs {
+                for x in xattrs {
+                    if let Ok(cname) = std::ffi::CString::new(x.name.as_str()) {
+                        libc::fsetxattr(
+                            fd,
+                            cname.as_ptr(),
+                            x.raw_value.as_ptr().cast(),
+                            x.raw_value.len(),
+                            0,
+                        );
+                    }
                 }
             }
+            #[cfg(not(target_os = "linux"))]
+            let _ = (xattrs, do_xattrs);
         }
     }
+    #[cfg(not(unix))]
+    let _ = (file, inode, xattrs, do_chown, do_xattrs);
 }
 
 fn apply_unix_metadata(
@@ -1636,11 +1644,54 @@ fn apply_unix_metadata(
     do_chown: bool,
     do_xattrs: bool,
 ) {
-    let _ = fs::set_permissions(
-        path,
-        fs::Permissions::from_mode((inode.mode & 0o7777) as u32),
-    );
-    if do_chown || do_xattrs {
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(
+            path,
+            fs::Permissions::from_mode((inode.mode & 0o7777) as u32),
+        );
+        if do_chown || do_xattrs {
+            let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+                return;
+            };
+            if do_chown {
+                unsafe {
+                    libc::lchown(cpath.as_ptr(), inode.uid, inode.gid);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            if do_xattrs {
+                for x in xattrs {
+                    if let Ok(cname) = std::ffi::CString::new(x.name.as_str()) {
+                        unsafe {
+                            libc::lsetxattr(
+                                cpath.as_ptr(),
+                                cname.as_ptr(),
+                                x.raw_value.as_ptr().cast(),
+                                x.raw_value.len(),
+                                0,
+                            );
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = xattrs;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, inode, xattrs, do_chown, do_xattrs);
+}
+
+fn apply_symlink_metadata(
+    path: &Path,
+    inode: &ErofsInode,
+    xattrs: &[XattrEntry],
+    do_chown: bool,
+    do_xattrs: bool,
+) {
+    #[cfg(unix)]
+    {
         let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
             return;
         };
@@ -1649,6 +1700,7 @@ fn apply_unix_metadata(
                 libc::lchown(cpath.as_ptr(), inode.uid, inode.gid);
             }
         }
+        #[cfg(target_os = "linux")]
         if do_xattrs {
             for x in xattrs {
                 if let Ok(cname) = std::ffi::CString::new(x.name.as_str()) {
@@ -1664,42 +1716,15 @@ fn apply_unix_metadata(
                 }
             }
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (xattrs, do_xattrs);
+        let _ = set_path_mtime(path, inode.mtime, inode.mtime_nsec);
     }
+    #[cfg(not(unix))]
+    let _ = (path, inode, xattrs, do_chown, do_xattrs);
 }
 
-fn apply_symlink_metadata(
-    path: &Path,
-    inode: &ErofsInode,
-    xattrs: &[XattrEntry],
-    do_chown: bool,
-    do_xattrs: bool,
-) {
-    let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
-        return;
-    };
-    if do_chown {
-        unsafe {
-            libc::lchown(cpath.as_ptr(), inode.uid, inode.gid);
-        }
-    }
-    if do_xattrs {
-        for x in xattrs {
-            if let Ok(cname) = std::ffi::CString::new(x.name.as_str()) {
-                unsafe {
-                    libc::lsetxattr(
-                        cpath.as_ptr(),
-                        cname.as_ptr(),
-                        x.raw_value.as_ptr().cast(),
-                        x.raw_value.len(),
-                        0,
-                    );
-                }
-            }
-        }
-    }
-    let _ = set_path_mtime(path, inode.mtime, inode.mtime_nsec);
-}
-
+#[cfg(unix)]
 fn set_path_mtime(path: &Path, secs: u64, nsec: u32) -> Result<()> {
     let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
         return Ok(());
@@ -1726,13 +1751,18 @@ fn set_path_mtime(path: &Path, secs: u64, nsec: u32) -> Result<()> {
 }
 
 fn create_special_node(path: &Path, mode: u16, rdev: u32) {
-    let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
-        return;
-    };
-    let _ = fs::remove_file(path);
-    unsafe {
-        libc::mknod(cpath.as_ptr(), mode as libc::mode_t, rdev as libc::dev_t);
+    #[cfg(unix)]
+    {
+        let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+            return;
+        };
+        let _ = fs::remove_file(path);
+        unsafe {
+            libc::mknod(cpath.as_ptr(), mode as libc::mode_t, rdev as libc::dev_t);
+        }
     }
+    #[cfg(not(unix))]
+    let _ = (path, mode, rdev);
 }
 
 #[cfg(test)]

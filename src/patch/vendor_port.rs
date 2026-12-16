@@ -237,7 +237,7 @@ fn copy_tree_merging(src: &Path, dst: &Path, skip_root_prop: bool) -> Result<usi
         if meta.file_type().is_symlink() {
             let target = fs::read_link(&sp)?;
             let _ = fs::remove_file(&dp);
-            std::os::unix::fs::symlink(&target, &dp)?;
+            crate::util::posix::symlink_file_or_dir(&target, &dp)?;
             copied += 1;
         } else if meta.is_dir() {
             copied += copy_tree_merging(&sp, &dp, false)?;

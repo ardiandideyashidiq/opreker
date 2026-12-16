@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -805,7 +807,10 @@ impl<'a> Ext4Volume<'a> {
             "ext4.scan.complete"
         );
 
+        #[cfg(unix)]
         let is_root = unsafe { libc::geteuid() == 0 };
+        #[cfg(not(unix))]
+        let is_root = false;
         let do_chown = is_root;
         let do_xattrs = is_root || apply_xattrs;
 
@@ -831,12 +836,13 @@ impl<'a> Ext4Volume<'a> {
                     S_IFDIR => {}
                     S_IFREG => {
                         let mode = (entry.inode.mode & 0o7777) as u32;
-                        let mut file = OpenOptions::new()
-                            .write(true)
-                            .create(true)
-                            .truncate(true)
-                            .mode(mode)
-                            .open(&full_path)?;
+                        let mut opts = OpenOptions::new();
+                        opts.write(true).create(true).truncate(true);
+                        #[cfg(unix)]
+                        opts.mode(mode);
+                        #[cfg(not(unix))]
+                        let _ = mode;
+                        let mut file = opts.open(&full_path)?;
                         let bytes = self.read_all_file_bytes(&entry.inode)?;
                         file.write_all(&bytes)?;
                         file.flush()?;
@@ -850,7 +856,7 @@ impl<'a> Ext4Volume<'a> {
                         let bytes = self.read_all_file_bytes(&entry.inode)?;
                         let target = String::from_utf8_lossy(&bytes).into_owned();
                         let _ = fs::remove_file(&full_path);
-                        std::os::unix::fs::symlink(&target, &full_path)?;
+                        crate::util::posix::symlink_file_or_dir(Path::new(&target), &full_path)?;
                         symlink_target = Some(target);
                         apply_path_metadata(
                             &full_path,
@@ -975,26 +981,34 @@ fn apply_fd_metadata(
     do_chown: bool,
     do_xattrs: bool,
 ) {
-    let fd = file.as_raw_fd();
-    unsafe {
-        libc::fchmod(fd, (inode.mode & 0o7777) as libc::mode_t);
-        if do_chown {
-            libc::fchown(fd, inode.uid, inode.gid);
-        }
-        if do_xattrs {
-            for x in xattrs {
-                if let Ok(cname) = std::ffi::CString::new(x.name.as_str()) {
-                    libc::fsetxattr(
-                        fd,
-                        cname.as_ptr(),
-                        x.raw_value.as_ptr().cast(),
-                        x.raw_value.len(),
-                        0,
-                    );
+    #[cfg(unix)]
+    {
+        let fd = file.as_raw_fd();
+        unsafe {
+            libc::fchmod(fd, (inode.mode & 0o7777) as libc::mode_t);
+            if do_chown {
+                libc::fchown(fd, inode.uid, inode.gid);
+            }
+            #[cfg(target_os = "linux")]
+            if do_xattrs {
+                for x in xattrs {
+                    if let Ok(cname) = std::ffi::CString::new(x.name.as_str()) {
+                        libc::fsetxattr(
+                            fd,
+                            cname.as_ptr(),
+                            x.raw_value.as_ptr().cast(),
+                            x.raw_value.len(),
+                            0,
+                        );
+                    }
                 }
             }
+            #[cfg(not(target_os = "linux"))]
+            let _ = (xattrs, do_xattrs);
         }
     }
+    #[cfg(not(unix))]
+    let _ = (file, inode, xattrs, do_chown, do_xattrs);
 }
 
 fn apply_path_metadata(
@@ -1005,42 +1019,51 @@ fn apply_path_metadata(
     do_xattrs: bool,
     is_symlink: bool,
 ) {
-    if !is_symlink {
-        let _ = fs::set_permissions(
-            path,
-            fs::Permissions::from_mode((inode.mode & 0o7777) as u32),
-        );
-    }
-    if do_chown || do_xattrs {
-        let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
-            return;
-        };
-        if do_chown {
-            unsafe {
-                libc::lchown(cpath.as_ptr(), inode.uid, inode.gid);
-            }
+    #[cfg(unix)]
+    {
+        if !is_symlink {
+            let _ = fs::set_permissions(
+                path,
+                fs::Permissions::from_mode((inode.mode & 0o7777) as u32),
+            );
         }
-        if do_xattrs {
-            for x in xattrs {
-                if let Ok(cname) = std::ffi::CString::new(x.name.as_str()) {
-                    unsafe {
-                        libc::lsetxattr(
-                            cpath.as_ptr(),
-                            cname.as_ptr(),
-                            x.raw_value.as_ptr().cast(),
-                            x.raw_value.len(),
-                            0,
-                        );
+        if do_chown || do_xattrs {
+            let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+                return;
+            };
+            if do_chown {
+                unsafe {
+                    libc::lchown(cpath.as_ptr(), inode.uid, inode.gid);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            if do_xattrs {
+                for x in xattrs {
+                    if let Ok(cname) = std::ffi::CString::new(x.name.as_str()) {
+                        unsafe {
+                            libc::lsetxattr(
+                                cpath.as_ptr(),
+                                cname.as_ptr(),
+                                x.raw_value.as_ptr().cast(),
+                                x.raw_value.len(),
+                                0,
+                            );
+                        }
                     }
                 }
             }
+            #[cfg(not(target_os = "linux"))]
+            let _ = xattrs;
+        }
+        if is_symlink {
+            let _ = set_path_mtime(path, inode.mtime, inode.mtime_nsec);
         }
     }
-    if is_symlink {
-        let _ = set_path_mtime(path, inode.mtime, inode.mtime_nsec);
-    }
+    #[cfg(not(unix))]
+    let _ = (path, inode, xattrs, do_chown, do_xattrs, is_symlink);
 }
 
+#[cfg(unix)]
 fn set_path_mtime(path: &Path, secs: u64, nsec: u32) -> Result<()> {
     let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
         return Ok(());
@@ -1067,13 +1090,18 @@ fn set_path_mtime(path: &Path, secs: u64, nsec: u32) -> Result<()> {
 }
 
 fn create_special_node(path: &Path, mode: u16, rdev: u32) {
-    let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
-        return;
-    };
-    let _ = fs::remove_file(path);
-    unsafe {
-        libc::mknod(cpath.as_ptr(), mode as libc::mode_t, rdev as libc::dev_t);
+    #[cfg(unix)]
+    {
+        let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+            return;
+        };
+        let _ = fs::remove_file(path);
+        unsafe {
+            libc::mknod(cpath.as_ptr(), mode as libc::mode_t, rdev as libc::dev_t);
+        }
     }
+    #[cfg(not(unix))]
+    let _ = (path, mode, rdev);
 }
 
 pub fn inspect_ext4(src: &ImageSource) -> Result<serde_json::Value> {

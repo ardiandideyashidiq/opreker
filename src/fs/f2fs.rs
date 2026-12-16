@@ -6,7 +6,6 @@ use serde::Serialize;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tracing::info;
 
@@ -574,7 +573,7 @@ impl<'a> F2fsVolume<'a> {
                 let data = self.read_inode_data(&child_inode)?;
                 let target = String::from_utf8_lossy(&data).into_owned();
                 let _ = fs::remove_file(&child_dst);
-                std::os::unix::fs::symlink(&target, &child_dst)?;
+                crate::util::posix::symlink_file_or_dir(Path::new(&target), &child_dst)?;
                 manifests.push(FileManifestEntry {
                     path: child_rel,
                     nid: child_ino as u64,
@@ -601,9 +600,9 @@ impl<'a> F2fsVolume<'a> {
                     let data = self.read_inode_data(&child_inode)?;
                     let mut f = File::create(&child_dst)?;
                     f.write_all(&data)?;
-                    let _ = fs::set_permissions(
+                    let _ = crate::util::posix::set_mode(
                         &child_dst,
-                        fs::Permissions::from_mode((child_inode.mode & 0o7777) as u32),
+                        (child_inode.mode & 0o7777) as u32,
                     );
                     seen_inos.insert(child_ino, child_rel.clone());
                 }

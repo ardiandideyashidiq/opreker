@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tracing::info;
 
@@ -116,7 +115,7 @@ fn walk_count_and_extract(
                         let payload = &data[payload_start..payload_end];
                         fs::write(&dst, payload)?;
                         if exec {
-                            let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
+                            let _ = crate::util::posix::set_mode(&dst, 0o755);
                         }
                         state
                             .file_hashes
@@ -136,7 +135,7 @@ fn walk_count_and_extract(
                         }
                         let target = String::from_utf8_lossy(&data[payload_start..payload_end]);
                         let _ = fs::remove_file(&dst);
-                        std::os::unix::fs::symlink(target.as_ref(), &dst)?;
+                        crate::util::posix::symlink_file_or_dir(Path::new(target.as_ref()), &dst)?;
                         state
                             .file_hashes
                             .insert(format!("romfs/{rel}"), blake3_hex(target.as_bytes()));
@@ -313,7 +312,9 @@ fn scan_dir_nodes(dir: &Path) -> Result<Vec<RomfsNode>> {
             let target = fs::read_link(&path)?.to_string_lossy().into_owned();
             out.push(RomfsNode::Symlink { name, target });
         } else if md.is_file() {
-            let exec = (md.permissions().mode() & 0o111) != 0;
+            let exec = crate::util::posix::file_mode(&md)
+                .map(|m| (m & 0o111) != 0)
+                .unwrap_or(false);
             let data = fs::read(&path)?;
             out.push(RomfsNode::File { name, exec, data });
         }

@@ -512,8 +512,7 @@ fn copy_tree_recursive(src: &Path, dst: &Path) -> Result<usize> {
         if meta.file_type().is_symlink() {
             let link_target = fs::read_link(&path)?;
             let _ = fs::remove_file(&target);
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&link_target, &target)?;
+            crate::util::posix::symlink_file_or_dir(&link_target, &target)?;
             copied += 1;
         } else if meta.is_dir() {
             copied += copy_tree_recursive(&path, &target)?;
