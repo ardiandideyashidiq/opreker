@@ -14,6 +14,7 @@ struct ImageInfo {
     details: Option<Value>,
 }
 
+#[cfg_attr(not(feature = "mcp"), allow(dead_code))]
 pub fn inspect_image_json(image: &Path) -> Result<Value> {
     let info = build_image_info(image)?;
     serde_json::to_value(&info).context("failed to serialize inspect result")

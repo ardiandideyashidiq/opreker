@@ -1,0 +1,32 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "opreker",
+  "version": "0.1.0",
+  "identifier": "dev.opreker.workbench",
+  "build": {
+    "beforeDevCommand": "bun run dev",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "bun run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "opreker — Android Firmware Workbench",
+        "width": 1280,
+        "height": 840,
+        "minWidth": 480,
+        "minHeight": 480,
+        "resizable": true,
+        "backgroundColor": "#0e0e11"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all"
+  }
+}
