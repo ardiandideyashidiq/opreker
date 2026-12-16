@@ -434,6 +434,9 @@ pub async fn import_to_origin(
     source_path: String,
 ) -> Result<CommandOutput, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        use std::io::{Read, Write};
+
+        CANCEL_REQUESTED.store(false, Ordering::SeqCst);
         let src = PathBuf::from(&source_path);
         if !src.is_file() {
             return Err(format!("Source file does not exist: {}", src.display()));
@@ -441,12 +444,68 @@ pub async fn import_to_origin(
         let file_name = src
             .file_name()
             .ok_or_else(|| "Source path has no file name".to_string())?;
+        let file_label = file_name.to_string_lossy().to_string();
         let origin = PathBuf::from(&origin_dir);
         fs::create_dir_all(&origin).map_err(|e| e.to_string())?;
         let dest = origin.join(file_name);
+
+        let total_bytes = fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+        let started = Instant::now();
+
         if src != dest {
-            fs::copy(&src, &dest).map_err(|e| format!("Failed to copy to origin: {e}"))?;
+            let mut reader = fs::File::open(&src)
+                .map_err(|e| format!("Failed to open source file: {e}"))?;
+            let mut writer = fs::File::create(&dest)
+                .map_err(|e| format!("Failed to create destination file: {e}"))?;
+
+            let mut buf = vec![0u8; 8 * 1024 * 1024];
+            let mut copied: u64 = 0;
+            let mut last_emit = Instant::now();
+
+            loop {
+                if CANCEL_REQUESTED.load(Ordering::Relaxed) {
+                    drop(writer);
+                    let _ = fs::remove_file(&dest);
+                    return Err("Import cancelled by user".to_string());
+                }
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| format!("Failed to read source file: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                writer
+                    .write_all(&buf[..n])
+                    .map_err(|e| format!("Failed to write destination file: {e}"))?;
+                copied += n as u64;
+
+                if last_emit.elapsed().as_millis() >= 100 || copied == total_bytes {
+                    last_emit = Instant::now();
+                    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                    let mbps = (copied as f64) / (1024.0 * 1024.0) / elapsed;
+                    let pct = if total_bytes > 0 {
+                        ((copied * 100) / total_bytes).min(100)
+                    } else {
+                        100
+                    };
+                    if let Some(app) = APP_HANDLE.get() {
+                        let _ = app.emit(
+                            "opreker:progress",
+                            ProgressEvent {
+                                line: format!(
+                                    "import.progress {pct}% {mbps:.1} MB/s {file_label}"
+                                ),
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                            },
+                        );
+                    }
+                }
+            }
+            writer
+                .flush()
+                .map_err(|e| format!("Failed to flush destination file: {e}"))?;
         }
+
         let payload = serde_json::json!({
             "source": src.display().to_string(),
             "destination": dest.display().to_string(),

@@ -702,6 +702,9 @@ export default function App() {
 
   async function handleImportFirmware(sourcePath: string) {
     if (!activeProject) return;
+    const fileName = sourcePath.split(/[\\/]/).pop() || sourcePath;
+    setBusy(true);
+    setActiveJob(`Importing ${fileName}…`);
     setProjectLoading(true);
     setProjectError(null);
     try {
@@ -714,6 +717,8 @@ export default function App() {
       setProjectError(err instanceof Error ? err.message : String(err));
     } finally {
       setProjectLoading(false);
+      setBusy(false);
+      setActiveJob(null);
     }
   }
 
