@@ -17,6 +17,7 @@
         "height": 840,
         "minWidth": 480,
         "minHeight": 480,
+        "maximized": true,
         "resizable": true,
         "backgroundColor": "#0e0e11"
       }
