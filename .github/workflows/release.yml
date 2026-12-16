@@ -1,0 +1,162 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  schedule:
+    # Daily nightly build at 02:00 UTC
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      nightly:
+        description: "Publish as timestamped nightly prerelease (ignored on tag push)"
+        type: boolean
+        default: true
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      release_name: ${{ steps.meta.outputs.release_name }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - id: meta
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            TAG="${{ github.ref_name }}"
+            NAME="opreker ${TAG}"
+            if [[ "$TAG" == *-* ]]; then
+              PRE="true"
+            else
+              PRE="false"
+            fi
+          else
+            TS=$(date -u +"%Y%m%d-%H%M")
+            TAG="nightly-${TS}"
+            NAME="opreker Nightly (${TS} UTC)"
+            PRE="true"
+          fi
+          echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_name=${NAME}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRE}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.label }})
+    needs: prepare
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            platform: ubuntu-22.04
+            target: ""
+            tauri_args: ""
+            os_type: unix
+          - label: windows-x86_64
+            platform: windows-latest
+            target: ""
+            tauri_args: ""
+            os_type: windows
+          - label: macos-arm64
+            platform: macos-latest
+            target: aarch64-apple-darwin
+            tauri_args: "--target aarch64-apple-darwin"
+            os_type: unix
+          - label: macos-x86_64
+            platform: macos-latest
+            target: x86_64-apple-darwin
+            tauri_args: "--target x86_64-apple-darwin"
+            os_type: unix
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils libfuse3-dev pkg-config
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Cache Bun packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('gui/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust workspaces
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.label }}
+          workspaces: |
+            . -> target
+            gui/src-tauri -> target
+
+      - name: Install frontend dependencies
+        working-directory: gui
+        run: bun install --frozen-lockfile
+
+      - name: Build CLI binaries (opreker & opr)
+        shell: bash
+        run: |
+          if [[ -n "${{ matrix.target }}" ]]; then
+            cargo build --release --locked --target "${{ matrix.target }}"
+            BIN_DIR="target/${{ matrix.target }}/release"
+          else
+            cargo build --release --locked
+            BIN_DIR="target/release"
+          fi
+          mkdir -p dist-cli
+          if [[ "${{ matrix.os_type }}" == "windows" ]]; then
+            cp "${BIN_DIR}/opreker.exe" "${BIN_DIR}/opr.exe" dist-cli/
+            (cd dist-cli && 7z a "../opreker-cli-${{ matrix.label }}.zip" opreker.exe opr.exe)
+          else
+            cp "${BIN_DIR}/opreker" "${BIN_DIR}/opr" dist-cli/
+            tar -czf "opreker-cli-${{ matrix.label }}.tar.gz" -C dist-cli opreker opr
+          fi
+
+      - name: Build and publish Tauri desktop bundle
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: gui
+          tagName: ${{ needs.prepare.outputs.tag_name }}
+          releaseName: ${{ needs.prepare.outputs.release_name }}
+          releaseBody: "Automated multi-platform build (CLI + Tauri v2 desktop bundles) for `${{ github.sha }}`."
+          releaseDraft: false
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          generateReleaseNotes: ${{ github.ref_type == 'tag' }}
+          args: ${{ matrix.tauri_args }}
+
+      - name: Upload CLI archive to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          if [[ "${{ matrix.os_type }}" == "windows" ]]; then
+            ASSET="opreker-cli-${{ matrix.label }}.zip"
+          else
+            ASSET="opreker-cli-${{ matrix.label }}.tar.gz"
+          fi
+          gh release upload "${{ needs.prepare.outputs.tag_name }}" "$ASSET" --clobber
