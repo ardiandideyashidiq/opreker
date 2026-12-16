@@ -59,7 +59,18 @@ pub fn run_unpack(
     fs::create_dir_all(&config_dir)?;
 
     if image_path.is_dir() {
-        unpack_super_dir(image_path, &out_dir, &config_dir, apply_xattrs)?;
+        if image_path.join("config").join("super_layout.json").is_file() {
+            unpack_super_dir(image_path, &out_dir, &config_dir, apply_xattrs)?;
+        } else {
+            unpack_image_dir(
+                image_path,
+                &out_dir,
+                apply_xattrs,
+                partitions,
+                verify_payload,
+                deep,
+            )?;
+        }
         info!(
             out = %out_dir.display(),
             total_ms = total_t0.elapsed().as_millis(),
@@ -237,6 +248,131 @@ fn unpack_super(
         sha256 = %original_sha256,
         elapsed_ms = t_base.elapsed().as_millis(),
         "baseline.recorded"
+    );
+    Ok(())
+}
+
+fn unpack_image_dir(
+    dir: &Path,
+    out_dir: &Path,
+    apply_xattrs: bool,
+    partitions: Option<&str>,
+    verify_payload: bool,
+    deep: bool,
+) -> Result<()> {
+    let filter: Option<std::collections::HashSet<String>> = partitions.map(|raw| {
+        raw.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+
+    let mut images: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for entry in fs::read_dir(dir).with_context(|| format!("failed to read {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext != "img" && ext != "bin" {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some(ref f) = filter
+            && !f.contains(stem)
+        {
+            continue;
+        }
+        images.push((stem.to_string(), path));
+    }
+    images.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if images.is_empty() {
+        bail!("no .img or .bin files found in {}", dir.display());
+    }
+
+    info!(
+        dir = %dir.display(),
+        images = images.len(),
+        "dir.unpack.discovered"
+    );
+
+    let unpacked = std::sync::atomic::AtomicUsize::new(0);
+    let skipped = std::sync::atomic::AtomicUsize::new(0);
+
+    images.par_iter().try_for_each(|(name, img_path)| {
+        let file = File::open(img_path)
+            .with_context(|| format!("failed to open {}", img_path.display()))?;
+        let src = ImageSource::open(&file)?;
+        let kind = crate::format::detect_kind(&src)?;
+        let unpackable = matches!(
+            kind,
+            ImageKind::Super
+                | ImageKind::Erofs
+                | ImageKind::Ext4
+                | ImageKind::F2fs
+                | ImageKind::Boot
+                | ImageKind::VendorBoot
+                | ImageKind::Dtbo
+                | ImageKind::Logo
+                | ImageKind::Splash
+                | ImageKind::Squashfs
+                | ImageKind::Romfs
+                | ImageKind::Payload
+                | ImageKind::Amlogic
+                | ImageKind::Rockchip
+                | ImageKind::Kdz
+                | ImageKind::Dz
+                | ImageKind::Pac
+                | ImageKind::Ofp
+                | ImageKind::Ops
+                | ImageKind::Ozip
+                | ImageKind::UpdateApp
+                | ImageKind::Allwinner
+                | ImageKind::Nb0
+                | ImageKind::Gpt
+        );
+        if !unpackable {
+            info!(
+                partition = %name,
+                kind = kind.as_str(),
+                "dir.unpack.skipped"
+            );
+            skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok::<(), anyhow::Error>(());
+        }
+        let target_out = out_dir.join(name);
+        info!(
+            partition = %name,
+            kind = kind.as_str(),
+            out = %target_out.display(),
+            "dir.unpack.item.start"
+        );
+        run_unpack(
+            img_path,
+            Some(&target_out),
+            apply_xattrs,
+            None,
+            None,
+            verify_payload,
+            deep,
+        )?;
+        unpacked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    })?;
+
+    info!(
+        unpacked = unpacked.load(std::sync::atomic::Ordering::Relaxed),
+        skipped = skipped.load(std::sync::atomic::Ordering::Relaxed),
+        out = %out_dir.display(),
+        "dir.unpack.complete"
     );
     Ok(())
 }
