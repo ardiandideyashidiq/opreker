@@ -49,7 +49,12 @@ fn single_erofs_unpack_repack_lossless_and_detects_edits() {
 
     let unpacked = work.join("unpacked");
     let st = Command::new(opreker_bin())
-        .args(["unpack", orig_img.to_str().unwrap(), "-o", unpacked.to_str().unwrap()])
+        .args([
+            "unpack",
+            orig_img.to_str().unwrap(),
+            "-o",
+            unpacked.to_str().unwrap(),
+        ])
         .status()
         .unwrap();
     assert!(st.success(), "unpack failed");
@@ -57,7 +62,12 @@ fn single_erofs_unpack_repack_lossless_and_detects_edits() {
     // Unmodified repack -> exact same SHA-256
     let repacked = work.join("repacked.img");
     let st = Command::new(opreker_bin())
-        .args(["repack", unpacked.to_str().unwrap(), "-o", repacked.to_str().unwrap()])
+        .args([
+            "repack",
+            unpacked.to_str().unwrap(),
+            "-o",
+            repacked.to_str().unwrap(),
+        ])
         .status()
         .unwrap();
     assert!(st.success(), "repack failed");
@@ -67,7 +77,12 @@ fn single_erofs_unpack_repack_lossless_and_detects_edits() {
     fs::write(unpacked.join("orig/etc/hello.txt"), b"HELLO-WORLD-5678").unwrap();
     let repacked_mod = work.join("repacked_mod.img");
     let st = Command::new(opreker_bin())
-        .args(["repack", unpacked.to_str().unwrap(), "-o", repacked_mod.to_str().unwrap()])
+        .args([
+            "repack",
+            unpacked.to_str().unwrap(),
+            "-o",
+            repacked_mod.to_str().unwrap(),
+        ])
         .status()
         .unwrap();
     assert!(st.success(), "repack after edit failed");
@@ -76,7 +91,12 @@ fn single_erofs_unpack_repack_lossless_and_detects_edits() {
     // Re-unpack modified image and verify updated file content
     let unpacked2 = work.join("unpacked2");
     let st = Command::new(opreker_bin())
-        .args(["unpack", repacked_mod.to_str().unwrap(), "-o", unpacked2.to_str().unwrap()])
+        .args([
+            "unpack",
+            repacked_mod.to_str().unwrap(),
+            "-o",
+            unpacked2.to_str().unwrap(),
+        ])
         .status()
         .unwrap();
     assert!(st.success(), "re-unpack failed");
@@ -130,19 +150,41 @@ fn super_sparse_unpack_repack_lossless_and_partial_edit() {
 
     let unpacked = work.join("unpacked");
     let st = Command::new(opreker_bin())
-        .args(["unpack", super_img.to_str().unwrap(), "-o", unpacked.to_str().unwrap()])
+        .args([
+            "unpack",
+            super_img.to_str().unwrap(),
+            "-o",
+            unpacked.to_str().unwrap(),
+        ])
         .status()
         .unwrap();
     assert!(st.success(), "super unpack failed");
-    assert!(unpacked.join("system_a.img").is_file(), "system_a.img should be extracted");
-    assert!(unpacked.join("vendor_a.img").is_file(), "vendor_a.img should be extracted");
-    assert!(!unpacked.join("system_a").exists(), "super unpack should stop at partition images");
-    assert!(!unpacked.join("vendor_a").exists(), "super unpack should stop at partition images");
+    assert!(
+        unpacked.join("system_a.img").is_file(),
+        "system_a.img should be extracted"
+    );
+    assert!(
+        unpacked.join("vendor_a.img").is_file(),
+        "vendor_a.img should be extracted"
+    );
+    assert!(
+        !unpacked.join("system_a").exists(),
+        "super unpack should stop at partition images"
+    );
+    assert!(
+        !unpacked.join("vendor_a").exists(),
+        "super unpack should stop at partition images"
+    );
 
     // 1. Unmodified repack -> exact same SHA-256
     let repacked = work.join("super_repacked.img");
     let st = Command::new(opreker_bin())
-        .args(["repack", unpacked.to_str().unwrap(), "-o", repacked.to_str().unwrap()])
+        .args([
+            "repack",
+            unpacked.to_str().unwrap(),
+            "-o",
+            repacked.to_str().unwrap(),
+        ])
         .status()
         .unwrap();
     assert!(st.success(), "super repack failed");
@@ -195,7 +237,12 @@ fn super_sparse_unpack_repack_lossless_and_partial_edit() {
 
     let repacked_mod = work.join("super_mod.img");
     let st = Command::new(opreker_bin())
-        .args(["repack", unpacked.to_str().unwrap(), "-o", repacked_mod.to_str().unwrap()])
+        .args([
+            "repack",
+            unpacked.to_str().unwrap(),
+            "-o",
+            repacked_mod.to_str().unwrap(),
+        ])
         .status()
         .unwrap();
     assert!(st.success(), "super repack after edit failed");
@@ -203,7 +250,12 @@ fn super_sparse_unpack_repack_lossless_and_partial_edit() {
 
     let unpacked2 = work.join("unpacked2");
     let st = Command::new(opreker_bin())
-        .args(["unpack", repacked_mod.to_str().unwrap(), "-o", unpacked2.to_str().unwrap()])
+        .args([
+            "unpack",
+            repacked_mod.to_str().unwrap(),
+            "-o",
+            unpacked2.to_str().unwrap(),
+        ])
         .status()
         .unwrap();
     assert!(st.success(), "re-unpack super_mod failed");
@@ -275,17 +327,33 @@ fn super_raw_unpack_repack_lossless_and_sparse_flag_and_config_edits() {
 
     let unpacked = work.join("unpacked");
     let st = Command::new(opreker_bin())
-        .args(["unpack", raw_super.to_str().unwrap(), "-o", unpacked.to_str().unwrap()])
+        .args([
+            "unpack",
+            raw_super.to_str().unwrap(),
+            "-o",
+            unpacked.to_str().unwrap(),
+        ])
         .status()
         .unwrap();
     assert!(st.success(), "raw super unpack failed");
-    assert!(unpacked.join("system_a.img").is_file(), "system_a.img should be extracted");
-    assert!(!unpacked.join("system_a").exists(), "raw super unpack should stop at partition images");
+    assert!(
+        unpacked.join("system_a.img").is_file(),
+        "system_a.img should be extracted"
+    );
+    assert!(
+        !unpacked.join("system_a").exists(),
+        "raw super unpack should stop at partition images"
+    );
 
     // 1. Default repack (no flags) on raw super.img -> exact same SHA-256
     let repacked = work.join("repacked_raw.img");
     let st = Command::new(opreker_bin())
-        .args(["repack", unpacked.to_str().unwrap(), "-o", repacked.to_str().unwrap()])
+        .args([
+            "repack",
+            unpacked.to_str().unwrap(),
+            "-o",
+            repacked.to_str().unwrap(),
+        ])
         .status()
         .unwrap();
     assert!(st.success(), "raw super repack failed");
@@ -342,7 +410,12 @@ fn super_raw_unpack_repack_lossless_and_sparse_flag_and_config_edits() {
     fs::write(&fs_cfg, format!("{orig_cfg}# comment\n")).unwrap();
     let repacked_cfg = work.join("repacked_cfg.img");
     let st = Command::new(opreker_bin())
-        .args(["repack", sys_unpacked.to_str().unwrap(), "-o", repacked_cfg.to_str().unwrap()])
+        .args([
+            "repack",
+            sys_unpacked.to_str().unwrap(),
+            "-o",
+            repacked_cfg.to_str().unwrap(),
+        ])
         .status()
         .unwrap();
     assert!(st.success(), "repack after fs_config edit failed");

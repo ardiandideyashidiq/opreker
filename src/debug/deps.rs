@@ -79,10 +79,10 @@ pub fn parse_elf64_dt_needed(elf: &[u8]) -> Option<Vec<String>> {
         let d_tag = read_u64_le(elf, pos);
         let d_val = read_u64_le(elf, pos + 8);
         match d_tag {
-            0 => break, // DT_NULL
+            0 => break,                               // DT_NULL
             1 => needed_offsets.push(d_val as usize), // DT_NEEDED
-            5 => strtab_vaddr = Some(d_val), // DT_STRTAB
-            10 => strsz = Some(d_val as usize), // DT_STRSZ
+            5 => strtab_vaddr = Some(d_val),          // DT_STRTAB
+            10 => strsz = Some(d_val as usize),       // DT_STRSZ
             _ => {}
         }
         pos += 16;

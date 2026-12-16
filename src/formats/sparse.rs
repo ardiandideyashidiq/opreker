@@ -572,7 +572,11 @@ fn write_sparse_slice(
         } else {
             let first4_bytes: [u8; 4] = blk_buf[0..4].try_into().unwrap();
             let first4 = u32::from_le_bytes(first4_bytes);
-            let is_fill = blk_buf.as_chunks::<4>().0.iter().all(|c| *c == first4_bytes);
+            let is_fill = blk_buf
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|c| *c == first4_bytes);
             if is_fill {
                 if let PendingChunk::Fill { val, blocks } = &mut pending
                     && *val == first4
@@ -782,4 +786,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&work);
     }
 }
-

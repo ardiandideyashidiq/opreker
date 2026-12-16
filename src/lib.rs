@@ -1194,7 +1194,10 @@ fn run_project_cmd(root: Option<&Path>, json: bool, action: ProjectCmd) -> Resul
             if json {
                 println!("{}", serde_json::to_string_pretty(&meta)?);
             } else {
-                println!("Opened project '{}' (updated {})", meta.name, meta.updated_at);
+                println!(
+                    "Opened project '{}' (updated {})",
+                    meta.name, meta.updated_at
+                );
             }
         }
         ProjectCmd::Scan { name } => {
@@ -1202,7 +1205,11 @@ fn run_project_cmd(root: Option<&Path>, json: bool, action: ProjectCmd) -> Resul
             if json {
                 println!("{}", serde_json::to_string_pretty(&scan)?);
             } else {
-                println!("Project: {} ({})", scan.project.name, scan.project_dir.display());
+                println!(
+                    "Project: {} ({})",
+                    scan.project.name,
+                    scan.project_dir.display()
+                );
                 println!("  origin/: {} file(s)", scan.origin.len());
                 for f in &scan.origin {
                     println!("    - {} ({} bytes)", f.name, f.size_bytes);

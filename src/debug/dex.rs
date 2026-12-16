@@ -116,7 +116,8 @@ fn parse_dex_unit(name: &str, dex: &[u8], class_filter: Option<&str>) -> Result<
 pub fn run_inspect_dex(path: &Path, class_filter: Option<&str>) -> Result<DexInspectReport> {
     let mut head = [0u8; 4];
     {
-        let mut f = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+        let mut f =
+            File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
         f.read_exact(&mut head)?;
     }
 
@@ -144,7 +145,10 @@ pub fn run_inspect_dex(path: &Path, class_filter: Option<&str>) -> Result<DexIns
             bail!("no .dex entries found in {}", path.display());
         }
     } else {
-        bail!("{} is neither a DEX file nor a ZIP/APK/JAR archive", path.display());
+        bail!(
+            "{} is neither a DEX file nor a ZIP/APK/JAR archive",
+            path.display()
+        );
     }
 
     Ok(DexInspectReport {

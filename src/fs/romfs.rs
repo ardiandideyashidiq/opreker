@@ -170,8 +170,8 @@ fn walk_count_and_extract(
                                     let payload = &data[pstart..pstart + tsize];
                                     fs::write(&dst, payload)?;
                                     state
-                            .file_hashes
-                            .insert(format!("romfs/{rel}"), blake3_hex(payload));
+                                        .file_hashes
+                                        .insert(format!("romfs/{rel}"), blake3_hex(payload));
                                 }
                             }
                             break;

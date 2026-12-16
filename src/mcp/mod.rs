@@ -1,7 +1,6 @@
 use crate::{
     avb, binary, cli, debug, device, ext4_build, fstab, inspect, kernelsu, lk, magisk, merge,
-    mount, payload, port, port_fixes, repack, sdat, selinux, sparse, unzip, vendor_port,
-    workspace,
+    mount, payload, port, port_fixes, repack, sdat, selinux, sparse, unzip, vendor_port, workspace,
 };
 use anyhow::Result;
 use rmcp::{
@@ -1410,9 +1409,7 @@ impl OprekerMcpServer {
     )]
     async fn lk_patch(&self, Parameters(p): Parameters<LkPatchParams>) -> CallToolResult {
         let is_read_only_op = p.dry_run || (p.list && !p.patch_policies && p.dump.is_none());
-        if !is_read_only_op
-            && let Err(e) = self.require_write("lk_patch")
-        {
+        if !is_read_only_op && let Err(e) = self.require_write("lk_patch") {
             return e;
         }
         run_blocking("lk_patch", move || {
@@ -1984,7 +1981,11 @@ impl OprekerMcpServer {
             return e;
         }
         run_blocking("adb_reboot", move || {
-            device::adb::run_adb_reboot(p.serial.as_deref(), p.tcp.as_deref(), p.target.as_deref())?;
+            device::adb::run_adb_reboot(
+                p.serial.as_deref(),
+                p.tcp.as_deref(),
+                p.target.as_deref(),
+            )?;
             Ok(json!({ "status": "ok", "target": p.target }))
         })
         .await

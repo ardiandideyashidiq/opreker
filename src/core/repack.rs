@@ -1918,7 +1918,10 @@ pub fn status_json(dir: &Path) -> Result<serde_json::Value> {
         }
     }
 
-    bail!("no opreker workspace or mount state found at {}", dir.display())
+    bail!(
+        "no opreker workspace or mount state found at {}",
+        dir.display()
+    )
 }
 
 #[cfg(test)]
@@ -1993,8 +1996,10 @@ mod tests {
         .unwrap();
 
         let out_img = work.join("rebuilt.img");
-        build_erofs_from_manifest("system", &cfg, &part_dir, &manifests, &out_img, "lz4", 1, None)
-            .unwrap();
+        build_erofs_from_manifest(
+            "system", &cfg, &part_dir, &manifests, &out_img, "lz4", 1, None,
+        )
+        .unwrap();
 
         let f = File::open(&out_img).unwrap();
         let src = ImageSource::open(&f).unwrap();

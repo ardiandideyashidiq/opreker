@@ -63,7 +63,12 @@ fn unzip_stored_and_deflated_entries() {
     }
 
     let output = Command::new(opreker_bin())
-        .args(["unzip", zip_path.to_str().unwrap(), "-o", out_dir.to_str().unwrap()])
+        .args([
+            "unzip",
+            zip_path.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(
@@ -169,7 +174,12 @@ fn unzip_skips_zip_slip_paths() {
     }
 
     let output = Command::new(opreker_bin())
-        .args(["unzip", zip_path.to_str().unwrap(), "-o", out_dir.to_str().unwrap()])
+        .args([
+            "unzip",
+            zip_path.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(output.status.success());

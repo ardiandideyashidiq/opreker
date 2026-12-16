@@ -59,7 +59,11 @@ pub fn run_unpack(
     fs::create_dir_all(&config_dir)?;
 
     if image_path.is_dir() {
-        if image_path.join("config").join("super_layout.json").is_file() {
+        if image_path
+            .join("config")
+            .join("super_layout.json")
+            .is_file()
+        {
             unpack_super_dir(image_path, &out_dir, &config_dir, apply_xattrs)?;
         } else {
             unpack_image_dir(

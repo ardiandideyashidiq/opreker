@@ -454,8 +454,16 @@ fn decode_base64(input: &str) -> Result<Vec<u8>> {
         if pad2 && !pad3 {
             bail!("invalid base64 padding");
         }
-        let c = if pad2 { 0 } else { val(chunk[2]).context("invalid base64 char")? };
-        let d = if pad3 { 0 } else { val(chunk[3]).context("invalid base64 char")? };
+        let c = if pad2 {
+            0
+        } else {
+            val(chunk[2]).context("invalid base64 char")?
+        };
+        let d = if pad3 {
+            0
+        } else {
+            val(chunk[3]).context("invalid base64 char")?
+        };
         out.push((a << 2) | (b >> 4));
         if !pad2 {
             out.push((b << 4) | (c >> 2));
@@ -787,8 +795,16 @@ mod tests {
                 let n = (b0 << 16) | (b1 << 8) | b2;
                 out.push(B64[((n >> 18) & 63) as usize] as char);
                 out.push(B64[((n >> 12) & 63) as usize] as char);
-                out.push(if chunk.len() > 1 { B64[((n >> 6) & 63) as usize] as char } else { '=' });
-                out.push(if chunk.len() > 2 { B64[(n & 63) as usize] as char } else { '=' });
+                out.push(if chunk.len() > 1 {
+                    B64[((n >> 6) & 63) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    B64[(n & 63) as usize] as char
+                } else {
+                    '='
+                });
             }
             out
         }
@@ -809,7 +825,14 @@ mod tests {
         let rep = run_adb_on_boot_with_pubkey(&d, Some(&pub_file)).unwrap();
         assert!(rep.installed_adb_keys);
         assert_eq!(rep.prop_files_updated, 2);
-        assert_eq!(fs::read_to_string(d.join("adb_keys")).unwrap(), format!("{token}\n"));
-        assert!(fs::read_to_string(d.join("product/etc/build.prop")).unwrap().contains("ro.adb.secure=1\n"));
+        assert_eq!(
+            fs::read_to_string(d.join("adb_keys")).unwrap(),
+            format!("{token}\n")
+        );
+        assert!(
+            fs::read_to_string(d.join("product/etc/build.prop"))
+                .unwrap()
+                .contains("ro.adb.secure=1\n")
+        );
     }
 }
