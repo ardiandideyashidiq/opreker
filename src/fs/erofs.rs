@@ -949,6 +949,7 @@ impl<'a> ErofsVolume<'a> {
             pos += 32;
             let mut blkaddr = read_u32_le(pack, 28);
             let mut prev_cblkcnt = 0u32;
+            let mut seen_head = false;
 
             for i in 0..16 {
                 let lo = read_14bits(pack, i * 14);
@@ -975,8 +976,12 @@ impl<'a> ErofsVolume<'a> {
                     }
                     _ => {
                         let clusterofs = lo & 0xFFF;
-                        blkaddr =
-                            blkaddr.wrapping_add(if prev_cblkcnt > 0 { prev_cblkcnt } else { 1 });
+                        if prev_cblkcnt > 0 {
+                            blkaddr = blkaddr.wrapping_add(prev_cblkcnt);
+                        } else if !big_pcluster || seen_head {
+                            blkaddr = blkaddr.wrapping_add(1);
+                        }
+                        seen_head = true;
                         prev_cblkcnt = 0;
                         out.push(DecodedLcluster {
                             ltype,
@@ -1483,6 +1488,7 @@ fn decode_4b_section(
         pos += 8;
 
         let mut prev_cblkcnt = 0u32;
+        let mut seen_head = false;
         for j in 0..rem {
             let lo = if j == 0 { lo0 } else { lo1 };
             let ltype = ((lo >> 12) & 0x03) as u8;
@@ -1508,7 +1514,12 @@ fn decode_4b_section(
                 }
                 _ => {
                     let clusterofs = lo & 0xFFF;
-                    blkaddr = blkaddr.wrapping_add(if prev_cblkcnt > 0 { prev_cblkcnt } else { 1 });
+                    if prev_cblkcnt > 0 {
+                        blkaddr = blkaddr.wrapping_add(prev_cblkcnt);
+                    } else if !big_pcluster || seen_head {
+                        blkaddr = blkaddr.wrapping_add(1);
+                    }
+                    seen_head = true;
                     prev_cblkcnt = 0;
                     out.push(DecodedLcluster {
                         ltype,
