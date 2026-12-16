@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   FileSearch,
   FolderArchive,
+  FolderCog,
   FolderOpen,
   FolderPlus,
   Layers,
@@ -52,12 +53,15 @@ type WorkspaceTab = "origin" | "work" | "out";
 export interface WorkspaceViewProps {
   projects: ProjectSummary[];
   activeProject: ProjectScan | null;
+  projectsRoot: string;
+  resolvedProjectsRoot: string;
   loading: boolean;
   busy: boolean;
   error: string | null;
   onSelectProject: (name: string) => void | Promise<void>;
   onCreateProject: (name: string) => void | Promise<void>;
   onDeleteProject: (name: string) => void | Promise<void>;
+  onChangeProjectsRoot: (root: string) => void | Promise<void>;
   onRefresh: () => void | Promise<void>;
   onImportFirmware: (sourcePath: string) => void | Promise<void>;
   onInspectFile: (path: string) => void;
@@ -92,12 +96,15 @@ function getWorkTargetStatus(target: WorkTarget): {
 export function WorkspaceView({
   projects,
   activeProject,
+  projectsRoot,
+  resolvedProjectsRoot,
   loading,
   busy,
   error,
   onSelectProject,
   onCreateProject,
   onDeleteProject,
+  onChangeProjectsRoot,
   onRefresh,
   onImportFirmware,
   onInspectFile,
@@ -112,6 +119,8 @@ export function WorkspaceView({
   const [internalNewOpen, setInternalNewOpen] = useState(false);
   const [newProjectName, setNewProjectName] = useState("");
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [rootDialogOpen, setRootDialogOpen] = useState(false);
+  const [rootDraft, setRootDraft] = useState(projectsRoot);
   const [dropActive, setDropActive] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
 
@@ -153,6 +162,22 @@ export function WorkspaceView({
     setNewOpen(false);
     setNewProjectName("");
     await onCreateProject(trimmed);
+  }
+
+  async function handleBrowseProjectsRoot() {
+    const picked = await pickFile({
+      directory: true,
+      title: "Select workspace projects directory",
+    });
+    if (picked) {
+      setRootDraft(picked);
+    }
+  }
+
+  async function handleRootSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setRootDialogOpen(false);
+    await onChangeProjectsRoot(rootDraft);
   }
 
   function handleDrop(e: React.DragEvent<HTMLDivElement>) {
@@ -227,6 +252,23 @@ export function WorkspaceView({
                 disabled={busy || loading}
               >
                 <RefreshCw className={cn("h-4 w-4", loading && "animate-spin")} />
+              </Button>
+            </Tooltip>
+
+            <Tooltip
+              content={`Workspace directory: ${projectsRoot || resolvedProjectsRoot || "default"}`}
+            >
+              <Button
+                variant="outline"
+                size="icon"
+                aria-label="Customize workspace directory"
+                onClick={() => {
+                  setRootDraft(projectsRoot || resolvedProjectsRoot);
+                  setRootDialogOpen(true);
+                }}
+                disabled={busy || loading}
+              >
+                <FolderCog className="h-4 w-4" />
               </Button>
             </Tooltip>
 
@@ -650,6 +692,22 @@ export function WorkspaceView({
               placeholder="e.g. pixel_ap3a_15"
               aria-label="Project name"
             />
+            <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+              <span className="truncate font-mono">
+                Location: {projectsRoot || resolvedProjectsRoot || "default"}
+              </span>
+              <button
+                type="button"
+                className="shrink-0 text-foreground underline underline-offset-2 hover:opacity-80 cursor-pointer"
+                onClick={() => {
+                  setNewOpen(false);
+                  setRootDraft(projectsRoot || resolvedProjectsRoot);
+                  setRootDialogOpen(true);
+                }}
+              >
+                Change
+              </button>
+            </div>
           </div>
           <DialogFooter>
             <Button
@@ -661,6 +719,60 @@ export function WorkspaceView({
             </Button>
             <Button type="submit" disabled={!newProjectName.trim() || busy}>
               Create Project
+            </Button>
+          </DialogFooter>
+        </form>
+      </Dialog>
+
+      {/* Workspace Root Directory Dialog */}
+      <Dialog open={rootDialogOpen} onOpenChange={setRootDialogOpen}>
+        <form onSubmit={(e) => void handleRootSubmit(e)}>
+          <DialogHeader>
+            <DialogTitle>Workspace Directory</DialogTitle>
+            <DialogDescription>
+              Choose where project folders (<code className="font-mono">origin/</code>,{" "}
+              <code className="font-mono">work/</code>, <code className="font-mono">out/</code>,{" "}
+              <code className="font-mono">logs/</code>) are stored.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="mt-4 flex items-center gap-2">
+            <Input
+              autoFocus
+              value={rootDraft}
+              onChange={(e) => setRootDraft(e.target.value)}
+              placeholder="Leave empty for system default"
+              aria-label="Workspace directory path"
+            />
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => void handleBrowseProjectsRoot()}
+              disabled={busy}
+            >
+              Browse…
+            </Button>
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => {
+                setRootDialogOpen(false);
+                void onChangeProjectsRoot("");
+              }}
+              disabled={busy}
+            >
+              Use Default
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setRootDialogOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" disabled={busy}>
+              Save
             </Button>
           </DialogFooter>
         </form>

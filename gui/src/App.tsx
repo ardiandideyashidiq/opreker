@@ -366,6 +366,10 @@ export default function App() {
   const [newProjectDialogOpen, setNewProjectDialogOpen] = useState(false);
 
   // Project workspace state
+  const [projectsRoot, setProjectsRoot] = useState<string>(
+    () => (typeof localStorage !== "undefined" ? localStorage.getItem("opreker.projectsRoot") ?? "" : "")
+  );
+  const [resolvedProjectsRoot, setResolvedProjectsRoot] = useState<string>("");
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [activeProject, setActiveProject] = useState<ProjectScan | null>(null);
   const [projectLoading, setProjectLoading] = useState(false);
@@ -423,12 +427,19 @@ export default function App() {
     }
   }
 
-  async function refreshProjects(targetName?: string, forceWire = false) {
+  async function refreshProjects(
+    targetName?: string,
+    forceWire = false,
+    rootOverride?: string | null
+  ) {
     if (!isTauriRuntime()) return;
+    const effectiveRoot =
+      rootOverride !== undefined ? rootOverride || undefined : projectsRoot || undefined;
     setProjectLoading(true);
     setProjectError(null);
     try {
-      const listRes = await listProjects();
+      const listRes = await listProjects(effectiveRoot);
+      if (listRes.root) setResolvedProjectsRoot(listRes.root);
       setProjects(listRes.projects);
       const chosen =
         targetName ??
@@ -436,7 +447,7 @@ export default function App() {
         listRes.last_project ??
         listRes.projects[0]?.name;
       if (chosen && listRes.projects.some((p) => p.name === chosen)) {
-        const scan = await scanProject(chosen);
+        const scan = await scanProject(chosen, effectiveRoot);
         setActiveProject(scan);
         applyProjectPaths(scan, forceWire);
       } else {
@@ -623,7 +634,8 @@ export default function App() {
     setProjectLoading(true);
     setProjectError(null);
     try {
-      const scan = await openProject(name);
+      const root = projectsRoot || undefined;
+      const scan = await openProject(name, root);
       setActiveProject(scan);
       applyProjectPaths(scan, true);
     } catch (err) {
@@ -637,8 +649,10 @@ export default function App() {
     setProjectLoading(true);
     setProjectError(null);
     try {
-      const scan = await initProject(name);
-      const listRes = await listProjects();
+      const root = projectsRoot || undefined;
+      const scan = await initProject(name, root);
+      const listRes = await listProjects(root);
+      if (listRes.root) setResolvedProjectsRoot(listRes.root);
       setProjects(listRes.projects);
       setActiveProject(scan);
       applyProjectPaths(scan, true);
@@ -653,12 +667,14 @@ export default function App() {
     setProjectLoading(true);
     setProjectError(null);
     try {
-      await deleteProject(name);
-      const listRes = await listProjects();
+      const root = projectsRoot || undefined;
+      await deleteProject(name, root);
+      const listRes = await listProjects(root);
+      if (listRes.root) setResolvedProjectsRoot(listRes.root);
       setProjects(listRes.projects);
       const next = listRes.last_project ?? listRes.projects[0]?.name;
       if (next) {
-        const scan = await scanProject(next);
+        const scan = await scanProject(next, root);
         setActiveProject(scan);
         applyProjectPaths(scan, true);
       } else {
@@ -671,13 +687,27 @@ export default function App() {
     }
   }
 
+  async function handleChangeProjectsRoot(nextRoot: string) {
+    const trimmed = nextRoot.trim();
+    setProjectsRoot(trimmed);
+    if (typeof localStorage !== "undefined") {
+      if (trimmed) {
+        localStorage.setItem("opreker.projectsRoot", trimmed);
+      } else {
+        localStorage.removeItem("opreker.projectsRoot");
+      }
+    }
+    await refreshProjects(undefined, true, trimmed || null);
+  }
+
   async function handleImportFirmware(sourcePath: string) {
     if (!activeProject) return;
     setProjectLoading(true);
     setProjectError(null);
     try {
+      const root = projectsRoot || undefined;
       await importToOrigin(activeProject.origin_dir, sourcePath);
-      const scan = await scanProject(activeProject.name);
+      const scan = await scanProject(activeProject.name, root);
       setActiveProject(scan);
       applyProjectPaths(scan, false);
     } catch (err) {
@@ -1021,12 +1051,15 @@ export default function App() {
               <WorkspaceView
                 projects={projects}
                 activeProject={activeProject}
+                projectsRoot={projectsRoot}
+                resolvedProjectsRoot={resolvedProjectsRoot}
                 loading={projectLoading}
                 busy={busy}
                 error={projectError}
                 onSelectProject={handleSelectProject}
                 onCreateProject={handleCreateProject}
                 onDeleteProject={handleDeleteProject}
+                onChangeProjectsRoot={handleChangeProjectsRoot}
                 onRefresh={() => refreshProjects(activeProject?.name)}
                 onImportFirmware={handleImportFirmware}
                 onInspectFile={handleInspectFromWorkspace}
