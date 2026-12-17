@@ -1,6 +1,5 @@
 import { useMemo, useState } from "react";
 import { ChevronRight, Search, Shield, Smartphone, Wrench, Zap } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -133,11 +132,6 @@ export function ToolsPage({ busy, onSelectTool }: ToolsPageProps) {
                           <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
                             {tool.cliCommand}
                           </span>
-                          {tool.destructive && (
-                            <Badge variant="warning" className="text-[10px] py-0">
-                              Modifies
-                            </Badge>
-                          )}
                         </div>
                         <p className="truncate text-[11px] text-muted-foreground">
                           {tool.summary}
