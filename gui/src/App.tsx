@@ -616,7 +616,6 @@ export default function App() {
         onSelectSection={setSection}
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
-        activeProjectName={activeProject?.name}
         logsOpen={settings.logPanelOpen}
         onToggleLogs={() =>
           updateSettings({ logPanelOpen: !settings.logPanelOpen })

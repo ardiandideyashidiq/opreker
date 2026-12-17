@@ -50,7 +50,6 @@ interface SidebarProps {
   onSelectSection: (s: SectionId) => void;
   collapsed: boolean;
   onToggleCollapse: () => void;
-  activeProjectName?: string;
   logsOpen: boolean;
   onToggleLogs: () => void;
   onOpenPalette: () => void;
@@ -63,7 +62,6 @@ export function Sidebar({
   onSelectSection,
   collapsed,
   onToggleCollapse,
-  activeProjectName,
   logsOpen,
   onToggleLogs,
   onOpenPalette,
@@ -127,17 +125,9 @@ export function Sidebar({
         )}
       >
         {!collapsed && (
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="text-sm font-bold tracking-tight">opreker</span>
-              <span className="rounded bg-primary/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary">
-                kitchen
-              </span>
-            </div>
-            <div className="truncate text-[11px] text-muted-foreground">
-              {activeProjectName ? activeProjectName : "No active project"}
-            </div>
-          </div>
+          <span className="truncate text-sm font-bold tracking-tight">
+            opreker
+          </span>
         )}
         <Tooltip
           content={collapsed ? "Expand sidebar" : "Collapse sidebar"}
