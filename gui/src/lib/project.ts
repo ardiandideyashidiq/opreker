@@ -70,6 +70,66 @@ export interface ProjectScan {
   out: OutputFile[];
 }
 
+export interface WorkspaceStats {
+  free_bytes: number | null;
+  total_bytes: number | null;
+  project_size_bytes: number | null;
+}
+
+export function fileStem(fileName: string): string {
+  const withoutExt = fileName.replace(
+    /\.(img|bin|zip|tar|gz|xz|zst|br|new\.dat|kdz|ofp|pac|ozip)$/i,
+    ""
+  );
+  return withoutExt || fileName;
+}
+
+export function detectOriginBadge(fileName: string): {
+  label: string;
+  category: "container" | "boot" | "ota" | "image" | "archive";
+} {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith(".new.dat.br") || lower.endsWith(".new.dat.xz")) {
+    return { label: "sdat.br", category: "ota" };
+  }
+  if (lower.endsWith(".new.dat")) {
+    return { label: "sdat", category: "ota" };
+  }
+  if (lower === "payload.bin" || lower.endsWith("_payload.bin")) {
+    return { label: "payload", category: "ota" };
+  }
+  if (lower.startsWith("super") && lower.endsWith(".img")) {
+    return { label: "super", category: "container" };
+  }
+  if (
+    lower.includes("boot") &&
+    lower.endsWith(".img")
+  ) {
+    return { label: "boot", category: "boot" };
+  }
+  if (lower.includes("vbmeta") && lower.endsWith(".img")) {
+    return { label: "vbmeta", category: "boot" };
+  }
+  if (lower.includes("dtbo") && lower.endsWith(".img")) {
+    return { label: "dtbo", category: "boot" };
+  }
+  if (lower.endsWith(".zip") || lower.endsWith(".tar") || lower.endsWith(".gz")) {
+    return { label: "zip/arc", category: "archive" };
+  }
+  if (
+    lower.endsWith(".kdz") ||
+    lower.endsWith(".ofp") ||
+    lower.endsWith(".pac") ||
+    lower.endsWith(".ozip")
+  ) {
+    return { label: lower.split(".").pop() || "oem", category: "container" };
+  }
+  if (lower.endsWith(".img")) {
+    return { label: "img", category: "image" };
+  }
+  return { label: "file", category: "image" };
+}
+
 export function formatBytes(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined || Number.isNaN(bytes) || bytes < 0) {
     return "—";
@@ -283,9 +343,61 @@ export async function getWorkspaceStatusJson(dir: string): Promise<WorkspaceStat
   return parseJsonStdout<WorkspaceStatusJson>(res, "workspace_status_json");
 }
 
-export async function importToOrigin(originDir: string, sourcePath: string): Promise<string> {
+export async function importToOrigin(originDir: string, sourcePath: string): Promise<void> {
   if (!isTauriRuntime()) {
     throw new Error("Importing firmware files requires the Tauri desktop runtime.");
   }
-  return invoke<string>("import_to_origin", { originDir, sourcePath });
+  const res = await invoke<CommandOutput>("import_to_origin", { originDir, sourcePath });
+  if (res && typeof res === "object" && "ok" in res && !res.ok) {
+    throw new Error(res.stderr.trim() || res.stdout.trim() || "Failed to import firmware");
+  }
+}
+
+export async function renameProject(
+  oldName: string,
+  newName: string,
+  root?: string
+): Promise<ProjectScan | null> {
+  if (!isTauriRuntime()) {
+    throw new Error("Project rename requires the Tauri desktop runtime.");
+  }
+  const res = await runTauriCommand("project_rename", {
+    oldName,
+    newName: newName.trim(),
+    ...(root ? { root } : {}),
+  });
+  const parsed = parseJsonStdout<unknown>(res, "project_rename");
+  return normalizeProjectScan(parsed) ?? (await scanProject(newName.trim(), root));
+}
+
+export async function openInFileManager(path: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const res = await runTauriCommand("open_in_file_manager", { path });
+  if (!res.ok) {
+    throw new Error(res.stderr.trim() || "Failed to open folder");
+  }
+}
+
+export async function deleteProjectItem(path: string, projectDir: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("Deleting files requires the Tauri desktop runtime.");
+  }
+  const res = await runTauriCommand("delete_project_item", { path, projectDir });
+  if (!res.ok) {
+    throw new Error(res.stderr.trim() || "Failed to delete item");
+  }
+}
+
+export async function getWorkspaceStats(
+  root?: string,
+  projectDir?: string
+): Promise<WorkspaceStats> {
+  if (!isTauriRuntime()) {
+    return { free_bytes: null, total_bytes: null, project_size_bytes: null };
+  }
+  const res = await runTauriCommand("get_workspace_stats", {
+    ...(root ? { root } : {}),
+    ...(projectDir ? { projectDir } : {}),
+  });
+  return parseJsonStdout<WorkspaceStats>(res, "get_workspace_stats");
 }

@@ -6,9 +6,10 @@ interface DialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   children: React.ReactNode;
+  className?: string;
 }
 
-export function Dialog({ open, onOpenChange, children }: DialogProps) {
+export function Dialog({ open, onOpenChange, children, className }: DialogProps) {
   const dialogRef = React.useRef<HTMLDialogElement>(null);
   const pressedOutsideRef = React.useRef(false);
 
@@ -55,7 +56,10 @@ export function Dialog({ open, onOpenChange, children }: DialogProps) {
         }
         pressedOutsideRef.current = false;
       }}
-      className="m-auto w-[calc(100%-2rem)] max-w-lg rounded-xl border border-border bg-card p-6 text-card-foreground shadow-lg backdrop:bg-black/60 backdrop:backdrop-blur-[2px]"
+      className={cn(
+        "m-auto w-[calc(100%-2rem)] max-w-lg rounded-xl border border-border bg-card p-6 text-card-foreground shadow-lg backdrop:bg-overlay backdrop:backdrop-blur-[2px]",
+        className
+      )}
     >
       <button
         type="button"
