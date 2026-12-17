@@ -255,6 +255,7 @@ pub async fn repack_workspace(
     dir: String,
     out_path: Option<String>,
     compression: Option<String>,
+    sparse: Option<bool>,
     timestamp: Option<u64>,
 ) -> Result<CommandOutput, String> {
     let display = format!("opreker repack {dir}");
@@ -267,7 +268,7 @@ pub async fn repack_workspace(
                 opreker::core::repack::RepackOptions {
                     out: out.as_deref(),
                     compress: comp.as_deref(),
-                    sparse: None,
+                    sparse,
                     keep_partitions: false,
                     jobs: None,
                     timestamp,
@@ -517,6 +518,239 @@ pub async fn import_to_origin(
             stderr: String::new(),
             command: format!("import {} -> {}", src.display(), dest.display()),
         })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn open_in_file_manager(path: String) -> Result<CommandOutput, String> {
+    let display = format!("open {path}");
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = PathBuf::from(&path);
+        if !target.exists() {
+            return Ok(CommandOutput {
+                ok: false,
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!("Path does not exist: {}", target.display()),
+                command: display,
+            });
+        }
+        #[cfg(target_os = "linux")]
+        let res = std::process::Command::new("xdg-open").arg(&target).spawn();
+        #[cfg(target_os = "macos")]
+        let res = std::process::Command::new("open").arg(&target).spawn();
+        #[cfg(target_os = "windows")]
+        let res = std::process::Command::new("explorer").arg(&target).spawn();
+
+        match res {
+            Ok(_) => Ok(CommandOutput {
+                ok: true,
+                exit_code: 0,
+                stdout: format!("Opened {}", target.display()),
+                stderr: String::new(),
+                command: display,
+            }),
+            Err(e) => Ok(CommandOutput {
+                ok: false,
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!("Failed to open file manager: {e}"),
+                command: display,
+            }),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn project_rename(
+    old_name: String,
+    new_name: String,
+    root: Option<String>,
+) -> Result<CommandOutput, String> {
+    let display = format!("opreker project rename {old_name} {new_name}");
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(run_in_process(display, || {
+            let trimmed = new_name.trim();
+            if trimmed.is_empty()
+                || trimmed == "."
+                || trimmed == ".."
+                || !trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+            {
+                anyhow::bail!(
+                    "Invalid project name '{trimmed}'. Use letters, numbers, dots, underscores, or hyphens."
+                );
+            }
+            let root_path = root
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(opreker::core::workspace::default_projects_root);
+
+            let old_dir = root_path.join(&old_name);
+            let new_dir = root_path.join(trimmed);
+            if !old_dir.is_dir() {
+                anyhow::bail!("Project '{old_name}' does not exist at {}", old_dir.display());
+            }
+            if new_dir.exists() {
+                anyhow::bail!("Project '{trimmed}' already exists");
+            }
+            fs::rename(&old_dir, &new_dir)?;
+
+            // Update project.json name field if present
+            let meta_path = new_dir.join("project.json");
+            if meta_path.is_file()
+                && let Ok(raw) = fs::read_to_string(&meta_path)
+                && let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(obj) = val.as_object_mut()
+            {
+                obj.insert("name".to_string(), serde_json::Value::String(trimmed.to_string()));
+                let _ = fs::write(&meta_path, serde_json::to_string_pretty(&val)?);
+            }
+
+            // Update workspace.json recent_projects & last_project if present
+            let index_path = root_path.join("workspace.json");
+            if index_path.is_file()
+                && let Ok(raw) = fs::read_to_string(&index_path)
+                && let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(obj) = val.as_object_mut()
+            {
+                if obj.get("last_project").and_then(|v| v.as_str()) == Some(old_name.as_str()) {
+                    obj.insert(
+                        "last_project".to_string(),
+                        serde_json::Value::String(trimmed.to_string()),
+                    );
+                }
+                if let Some(arr) = obj.get_mut("recent_projects").and_then(|v| v.as_array_mut()) {
+                    for item in arr.iter_mut() {
+                        if item.as_str() == Some(old_name.as_str()) {
+                            *item = serde_json::Value::String(trimmed.to_string());
+                        }
+                    }
+                }
+                let _ = fs::write(&index_path, serde_json::to_string_pretty(&val)?);
+            }
+
+            let scan = opreker::core::workspace::scan_project(trimmed, Some(&root_path))?;
+            Ok(Some(serde_json::to_string_pretty(&scan)?))
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn delete_project_item(
+    path: String,
+    project_dir: String,
+) -> Result<CommandOutput, String> {
+    let display = format!("rm {path}");
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(run_in_process(display, || {
+            let target = PathBuf::from(&path);
+            let proj = PathBuf::from(&project_dir);
+            let canon_target = fs::canonicalize(&target)?;
+            let canon_proj = fs::canonicalize(&proj)?;
+            if canon_target == canon_proj || !canon_target.starts_with(&canon_proj) {
+                anyhow::bail!("Refusing to delete path outside project directory");
+            }
+            if canon_target.is_dir() {
+                fs::remove_dir_all(&canon_target)?;
+            } else {
+                fs::remove_file(&canon_target)?;
+            }
+            Ok(Some(
+                serde_json::json!({ "deleted": canon_target.display().to_string() }).to_string(),
+            ))
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total: u64 = 0;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        if let Ok(entries) = fs::read_dir(&cur) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    if meta.is_dir() {
+                        stack.push(p);
+                    } else if meta.is_file() {
+                        total = total.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+fn disk_free_total(path: &Path) -> (Option<u64>, Option<u64>) {
+    #[cfg(unix)]
+    {
+        let probe = if path.exists() {
+            path
+        } else {
+            path.parent().unwrap_or(Path::new("/"))
+        };
+        if let Ok(out) = std::process::Command::new("df")
+            .args(["-B1", "-P"])
+            .arg(probe)
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(line) = text.lines().nth(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 4 {
+                    let total = cols[1].parse::<u64>().ok();
+                    let free = cols[3].parse::<u64>().ok();
+                    return (free, total);
+                }
+            }
+        }
+    }
+    (None, None)
+}
+
+#[tauri::command]
+pub async fn get_workspace_stats(
+    root: Option<String>,
+    project_dir: Option<String>,
+) -> Result<CommandOutput, String> {
+    let display = "opreker workspace stats".to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(run_in_process(display, || {
+            let root_path = root
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(opreker::core::workspace::default_projects_root);
+            let proj_path = project_dir
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from);
+            let project_size_bytes = proj_path
+                .as_deref()
+                .filter(|p| p.is_dir())
+                .map(dir_size_bytes);
+            let probe = proj_path
+                .as_deref()
+                .filter(|p| p.exists())
+                .unwrap_or(root_path.as_path());
+            let (free_bytes, total_bytes) = disk_free_total(probe);
+            let payload = serde_json::json!({
+                "free_bytes": free_bytes,
+                "total_bytes": total_bytes,
+                "project_size_bytes": project_size_bytes,
+            });
+            Ok(Some(payload.to_string()))
+        }))
     })
     .await
     .map_err(|e| e.to_string())?

@@ -30,6 +30,10 @@ pub fn run() {
             commands::project_open,
             commands::project_scan,
             commands::project_delete,
+            commands::project_rename,
+            commands::delete_project_item,
+            commands::open_in_file_manager,
+            commands::get_workspace_stats,
             commands::import_to_origin,
         ])
         .run(tauri::generate_context!())

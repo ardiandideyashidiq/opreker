@@ -15,8 +15,8 @@
         "title": "opreker — Android Firmware Workbench",
         "width": 1280,
         "height": 840,
-        "minWidth": 480,
-        "minHeight": 480,
+        "minWidth": 760,
+        "minHeight": 540,
         "maximized": true,
         "resizable": true,
         "backgroundColor": "#0e0e11"
