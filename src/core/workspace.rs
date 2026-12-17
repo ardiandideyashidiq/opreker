@@ -84,7 +84,9 @@ pub fn default_projects_root() -> PathBuf {
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
         && !local_app_data.is_empty()
     {
-        return PathBuf::from(local_app_data).join("opreker").join("projects");
+        return PathBuf::from(local_app_data)
+            .join("opreker")
+            .join("projects");
     }
     if let Some(home) = std::env::var_os("HOME")
         && !home.is_empty()

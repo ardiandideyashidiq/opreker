@@ -164,6 +164,11 @@ impl ImageSource {
     }
 
     #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
     pub fn is_sparse(&self) -> bool {
         matches!(self, Self::Sparse { .. })
     }

@@ -731,7 +731,8 @@ pub fn run() -> Result<()> {
 
 /// Execute an `opreker` CLI command in-process from argument strings (without re-initializing tracing).
 pub fn run_with_args(args: &[String]) -> Result<()> {
-    let cli = Cli::try_parse_from(std::iter::once("opreker").chain(args.iter().map(String::as_str)))?;
+    let cli =
+        Cli::try_parse_from(std::iter::once("opreker").chain(args.iter().map(String::as_str)))?;
     dispatch(cli.command)
 }
 

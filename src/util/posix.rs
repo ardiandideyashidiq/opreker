@@ -24,7 +24,10 @@ pub const fn is_symlink(mode: u16) -> bool {
     (mode & S_IFMT) == S_IFLNK
 }
 
-pub fn symlink_file_or_dir(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+pub fn symlink_file_or_dir(
+    target: &std::path::Path,
+    link: &std::path::Path,
+) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(target, link)

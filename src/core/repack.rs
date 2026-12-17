@@ -1283,13 +1283,11 @@ fn collect_delta_new_entries(
             let ov = delta_meta
                 .overrides
                 .get(&DeltaMetadata::key(part_name, &rel));
-            let perm = ov
-                .and_then(|o| o.mode)
-                .unwrap_or_else(|| {
-                    crate::util::posix::file_mode(&meta)
-                        .map(|m| (m as u16) & 0o7777)
-                        .unwrap_or(0o644)
-                });
+            let perm = ov.and_then(|o| o.mode).unwrap_or_else(|| {
+                crate::util::posix::file_mode(&meta)
+                    .map(|m| (m as u16) & 0o7777)
+                    .unwrap_or(0o644)
+            });
             let (def_uid, def_gid) = default_android_owner(&rel);
             let uid = ov.and_then(|o| o.uid).unwrap_or(def_uid);
             let gid = ov.and_then(|o| o.gid).unwrap_or(def_gid);
