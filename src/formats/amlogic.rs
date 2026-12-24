@@ -161,6 +161,15 @@ pub fn inspect_amlogic(src: &ImageSource) -> Result<serde_json::Value> {
 }
 
 pub fn unpack_amlogic(image_path: &Path, src: &ImageSource, out_dir: &Path) -> Result<()> {
+    unpack_amlogic_with_hash(image_path, src, out_dir, false)
+}
+
+pub fn unpack_amlogic_with_hash(
+    image_path: &Path,
+    src: &ImageSource,
+    out_dir: &Path,
+    hash: bool,
+) -> Result<()> {
     let mut data = vec![0u8; src.len() as usize];
     src.read_at(0, &mut data)?;
     let (meta, payloads) = parse_amlogic(&data)?;
@@ -173,12 +182,17 @@ pub fn unpack_amlogic(image_path: &Path, src: &ImageSource, out_dir: &Path) -> R
     let mut file_hashes = HashMap::with_capacity(meta.items.len());
     for (item, payload) in meta.items.iter().zip(payloads.iter()) {
         fs::write(out_dir.join(&item.file), payload)?;
-        file_hashes.insert(item.file.clone(), blake3_hex(payload));
+        if hash {
+            file_hashes.insert(item.file.clone(), blake3_hex(payload));
+        }
     }
 
     let meta_bytes = serde_json::to_vec_pretty(&meta)?;
     fs::write(config_dir.join("amlogic.json"), &meta_bytes)?;
 
+    if !hash {
+        return Ok(());
+    }
     let original_sha256 = sha256_file(image_path)?;
     copy_file_fast_verified(
         image_path,
@@ -205,6 +219,10 @@ pub fn unpack_amlogic(image_path: &Path, src: &ImageSource, out_dir: &Path) -> R
 }
 
 pub fn repack_amlogic(unpacked_dir: &Path, out_path: &Path) -> Result<()> {
+    repack_amlogic_with_hash(unpacked_dir, out_path, false)
+}
+
+pub fn repack_amlogic_with_hash(unpacked_dir: &Path, out_path: &Path, hash: bool) -> Result<()> {
     let config_dir = unpacked_dir.join("config");
     let meta_path = config_dir.join("amlogic.json");
     let meta_bytes =
@@ -212,7 +230,7 @@ pub fn repack_amlogic(unpacked_dir: &Path, out_path: &Path) -> Result<()> {
     let meta: AmlogicMetadata = serde_json::from_slice(&meta_bytes)?;
 
     let baseline_path = config_dir.join("amlogic_baseline.json");
-    if baseline_path.is_file() {
+    if hash && baseline_path.is_file() {
         let baseline: AmlogicBaseline = serde_json::from_slice(&fs::read(&baseline_path)?)?;
         let baseline_img = config_dir.join(".baseline.img");
         let mut unchanged = baseline_img.is_file()
@@ -358,14 +376,14 @@ mod tests {
         let src = ImageSource::open(&file).unwrap();
 
         let unpacked = work.join("unpacked");
-        unpack_amlogic(&img_path, &src, &unpacked).unwrap();
+        unpack_amlogic_with_hash(&img_path, &src, &unpacked, true).unwrap();
         assert_eq!(
             fs::read(unpacked.join("amlogic/00_bootup.bmp")).unwrap(),
             bmp0
         );
 
         let repacked = work.join("repacked.img");
-        repack_amlogic(&unpacked, &repacked).unwrap();
+        repack_amlogic_with_hash(&unpacked, &repacked, true).unwrap();
         assert_eq!(fs::read(&repacked).unwrap(), raw);
 
         fs::write(unpacked.join("amlogic/00_bootup.bmp"), b"BM-edited-logo").unwrap();

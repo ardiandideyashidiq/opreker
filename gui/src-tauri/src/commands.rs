@@ -55,7 +55,10 @@ impl Visit for FieldVisitor {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
         if field.name() == "message" {
             self.message = format!("{value:?}");
-            if self.message.starts_with('"') && self.message.ends_with('"') && self.message.len() >= 2 {
+            if self.message.starts_with('"')
+                && self.message.ends_with('"')
+                && self.message.len() >= 2
+            {
                 self.message = self.message[1..self.message.len() - 1].to_string();
             }
         } else {
@@ -113,10 +116,7 @@ impl<S: Subscriber> Layer<S> for TauriProgressLayer {
         };
 
         if let Some(app) = APP_HANDLE.get() {
-            let _ = app.emit(
-                "opreker:progress",
-                ProgressEvent { line, elapsed_ms },
-            );
+            let _ = app.emit("opreker:progress", ProgressEvent { line, elapsed_ms });
         }
     }
 }
@@ -231,9 +231,7 @@ pub async fn unpack_image(
     let display = format!("opreker unpack {path}");
     tauri::async_runtime::spawn_blocking(move || {
         Ok(run_in_process(display, || {
-            let out_path = out_dir
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from);
+            let out_path = out_dir.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
             opreker::cli::unpack::run_unpack(
                 Path::new(&path),
                 out_path.as_deref(),
@@ -272,6 +270,7 @@ pub async fn repack_workspace(
                     keep_partitions: false,
                     jobs: None,
                     timestamp,
+                    hash: false,
                 },
             )?;
             Ok(None)
@@ -420,9 +419,7 @@ pub async fn project_delete(name: String, root: Option<String>) -> Result<Comman
         Ok(run_in_process(display, || {
             let root_path = root.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
             opreker::core::workspace::delete_project(&name, root_path.as_deref())?;
-            Ok(Some(
-                serde_json::json!({ "deleted": name }).to_string(),
-            ))
+            Ok(Some(serde_json::json!({ "deleted": name }).to_string()))
         }))
     })
     .await
@@ -454,8 +451,8 @@ pub async fn import_to_origin(
         let started = Instant::now();
 
         if src != dest {
-            let mut reader = fs::File::open(&src)
-                .map_err(|e| format!("Failed to open source file: {e}"))?;
+            let mut reader =
+                fs::File::open(&src).map_err(|e| format!("Failed to open source file: {e}"))?;
             let mut writer = fs::File::create(&dest)
                 .map_err(|e| format!("Failed to create destination file: {e}"))?;
 
@@ -493,9 +490,7 @@ pub async fn import_to_origin(
                         let _ = app.emit(
                             "opreker:progress",
                             ProgressEvent {
-                                line: format!(
-                                    "import.progress {pct}% {mbps:.1} MB/s {file_label}"
-                                ),
+                                line: format!("import.progress {pct}% {mbps:.1} MB/s {file_label}"),
                                 elapsed_ms: started.elapsed().as_millis() as u64,
                             },
                         );

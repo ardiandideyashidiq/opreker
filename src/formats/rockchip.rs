@@ -132,6 +132,15 @@ pub fn inspect_rockchip(src: &ImageSource) -> Result<serde_json::Value> {
 }
 
 pub fn unpack_rockchip(image_path: &Path, src: &ImageSource, out_dir: &Path) -> Result<()> {
+    unpack_rockchip_with_hash(image_path, src, out_dir, false)
+}
+
+pub fn unpack_rockchip_with_hash(
+    image_path: &Path,
+    src: &ImageSource,
+    out_dir: &Path,
+    hash: bool,
+) -> Result<()> {
     let mut data = vec![0u8; src.len() as usize];
     src.read_at(0, &mut data)?;
     let (meta, payloads) = parse_rockchip(&data)?;
@@ -144,12 +153,17 @@ pub fn unpack_rockchip(image_path: &Path, src: &ImageSource, out_dir: &Path) -> 
     let mut file_hashes = HashMap::with_capacity(meta.entries.len());
     for (ent, payload) in meta.entries.iter().zip(payloads.iter()) {
         fs::write(out_dir.join(&ent.file), payload)?;
-        file_hashes.insert(ent.file.clone(), blake3_hex(payload));
+        if hash {
+            file_hashes.insert(ent.file.clone(), blake3_hex(payload));
+        }
     }
 
     let meta_bytes = serde_json::to_vec_pretty(&meta)?;
     fs::write(config_dir.join("rockchip.json"), &meta_bytes)?;
 
+    if !hash {
+        return Ok(());
+    }
     let original_sha256 = sha256_file(image_path)?;
     copy_file_fast_verified(
         image_path,
@@ -175,6 +189,10 @@ pub fn unpack_rockchip(image_path: &Path, src: &ImageSource, out_dir: &Path) -> 
 }
 
 pub fn repack_rockchip(unpacked_dir: &Path, out_path: &Path) -> Result<()> {
+    repack_rockchip_with_hash(unpacked_dir, out_path, false)
+}
+
+pub fn repack_rockchip_with_hash(unpacked_dir: &Path, out_path: &Path, hash: bool) -> Result<()> {
     let config_dir = unpacked_dir.join("config");
     let meta_path = config_dir.join("rockchip.json");
     let meta_bytes =
@@ -182,7 +200,7 @@ pub fn repack_rockchip(unpacked_dir: &Path, out_path: &Path) -> Result<()> {
     let meta: RockchipMetadata = serde_json::from_slice(&meta_bytes)?;
 
     let baseline_path = config_dir.join("rockchip_baseline.json");
-    if baseline_path.is_file() {
+    if hash && baseline_path.is_file() {
         let baseline: RockchipBaseline = serde_json::from_slice(&fs::read(&baseline_path)?)?;
         let baseline_img = config_dir.join(".baseline.img");
         let mut unchanged = baseline_img.is_file()

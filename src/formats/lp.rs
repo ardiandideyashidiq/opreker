@@ -371,8 +371,14 @@ fn write_at_logical_pos(
     }
     file.write_all(bytes)?;
     let written = bytes.len() as u64;
+    let previous_window = *file_pos / (64 * 1024 * 1024);
     *file_pos += written;
     *logical_pos += written;
+    // Periodic synchronous writeback keeps dirty pages bounded and performs
+    // better than relying on background writeback throttling on NVMe.
+    if *file_pos / (64 * 1024 * 1024) != previous_window {
+        file.sync_data()?;
+    }
     Ok(())
 }
 
@@ -402,10 +408,16 @@ fn extract_partition_raw_inner(
         let phys_start = ext.target_data * LP_SECTOR_SIZE;
         src.visit_range(phys_start, ext_len, |chunk| match chunk {
             ImageChunk::Raw(slice) => {
-                if let Some(ref mut h) = hasher {
-                    h.update(slice);
+                // Hash and write the same bounded window before advancing. Hashing an
+                // entire multi-GB extent first faults it all in, then the write pass
+                // can fault it in again under page-cache pressure.
+                for bytes in slice.chunks(1024 * 1024) {
+                    if let Some(ref mut h) = hasher {
+                        h.update(bytes);
+                    }
+                    write_at_logical_pos(&mut file, &mut file_pos, &mut logical_pos, bytes)?;
                 }
-                write_at_logical_pos(&mut file, &mut file_pos, &mut logical_pos, slice)
+                Ok(())
             }
             ImageChunk::Zero(len) => {
                 if let Some(ref mut h) = hasher {
@@ -440,7 +452,7 @@ fn extract_partition_raw_inner(
     }
 
     file.set_len(part.size_bytes)?;
-    file.flush()?;
+    file.sync_data()?;
     Ok(hasher.map(|h| h.finalize().to_hex().to_string()))
 }
 
@@ -981,6 +993,56 @@ fn write_super_sparse(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn extract_hashes_chunk_boundaries_and_holes() {
+        let dir = crate::util::temp::TempDir::new("opreker_lp_chunks").unwrap();
+        // An unaligned physical start and a short final chunk catch offsets
+        // accidentally reset when advancing the bounded hash/write window.
+        let data: Vec<u8> = (0..(2 * 1024 * 1024 + 1536))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let input = dir.path().join("input.img");
+        fs::write(&input, &data).unwrap();
+        let file = File::open(&input).unwrap();
+        let src = ImageSource::open(&file).unwrap();
+        let raw_len = data.len() as u64 - 512;
+        let part = LpPartition {
+            name: "test".into(),
+            attributes: 0,
+            group_name: "default".into(),
+            size_bytes: raw_len + 1024,
+            extents: vec![
+                LpExtent {
+                    num_sectors: 1,
+                    target_type: 1,
+                    target_data: 0,
+                    target_source: 0,
+                },
+                LpExtent {
+                    num_sectors: raw_len / 512,
+                    target_type: LP_TARGET_TYPE_LINEAR,
+                    target_data: 1,
+                    target_source: 0,
+                },
+                LpExtent {
+                    num_sectors: 1,
+                    target_type: 1,
+                    target_data: 0,
+                    target_source: 0,
+                },
+            ],
+        };
+        let mut expected = vec![0; 512];
+        expected.extend_from_slice(&data[512..]);
+        expected.resize(expected.len() + 512, 0);
+        let output = dir.path().join("partition.img");
+        let hash = extract_partition_raw_with_hash(&src, &part, &output).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), expected);
+        assert_eq!(hash, blake3::hash(&expected).to_hex().to_string());
+        extract_partition_raw(&src, &part, &output).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), expected);
+    }
 
     fn test_temp_dir(prefix: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()

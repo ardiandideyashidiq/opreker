@@ -1,4 +1,3 @@
-use crate::cli::unpack::run_unpack;
 use crate::format::{ImageKind, detect_kind};
 use crate::port::parse_props;
 use crate::sparse::ImageSource;
@@ -82,6 +81,30 @@ pub fn run_dump(
     resume: bool,
     jobs: Option<usize>,
 ) -> Result<PathBuf> {
+    run_dump_with_hash(input, out_opt, resume, jobs, false)
+}
+
+pub fn run_dump_with_hash(
+    input: &Path,
+    out_opt: Option<&Path>,
+    resume: bool,
+    jobs: Option<usize>,
+    hash: bool,
+) -> Result<PathBuf> {
+    let unpack = |input: &Path, out: &Path, jobs| {
+        super::unpack::run_unpack_with_options(
+            input,
+            Some(out),
+            super::unpack::UnpackOptions {
+                apply_xattrs: false,
+                jobs,
+                partitions: None,
+                verify_payload: true,
+                deep: true,
+                hash,
+            },
+        )
+    };
     let out_dir = match out_opt {
         Some(p) => p.to_path_buf(),
         None => {
@@ -98,7 +121,7 @@ pub fn run_dump(
     if !resume || !stage_dir.is_dir() {
         fs::create_dir_all(&stage_dir)?;
         if input.is_file() {
-            run_unpack(input, Some(&stage_dir), false, jobs, None, true, true)?;
+            unpack(input, &stage_dir, jobs)?;
         }
     }
 
@@ -127,7 +150,7 @@ pub fn run_dump(
     for container in ["payload.bin", "super.img"] {
         let cpath = stage_dir.join(container);
         if cpath.is_file() {
-            let _ = run_unpack(&cpath, Some(&out_dir), false, None, None, true, true);
+            let _ = unpack(&cpath, &out_dir, None);
         }
     }
 
@@ -156,7 +179,7 @@ pub fn run_dump(
                 let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("part");
                 let part_out = out_dir.join(stem);
                 if !resume || !part_out.is_dir() {
-                    let _ = run_unpack(&p, Some(&part_out), false, None, None, true, true);
+                    let _ = unpack(&p, &part_out, None);
                 }
             }
         }

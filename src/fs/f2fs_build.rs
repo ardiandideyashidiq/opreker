@@ -171,7 +171,9 @@ pub fn build_f2fs_image(
             let sz = match &e.payload {
                 ErofsPayload::File(p) => fs::metadata(p)?.len(),
                 ErofsPayload::Bytes(b) => b.len() as u64,
-                ErofsPayload::None | ErofsPayload::VolumeNid(_) => 0,
+                ErofsPayload::None | ErofsPayload::VolumeNid(_) | ErofsPayload::VolumeRawNid(_) => {
+                    0
+                }
             };
             let nblks = sz.div_ceil(BLOCK_SIZE as u64) as usize;
             let extra_nodes = nblks
@@ -286,7 +288,9 @@ pub fn build_f2fs_image(
             let data = match &entry_by_ino[&ino].payload {
                 ErofsPayload::File(p) => fs::read(p)?,
                 ErofsPayload::Bytes(b) => b.clone(),
-                ErofsPayload::None | ErofsPayload::VolumeNid(_) => Vec::new(),
+                ErofsPayload::None | ErofsPayload::VolumeNid(_) | ErofsPayload::VolumeRawNid(_) => {
+                    Vec::new()
+                }
             };
             if !data.is_empty() {
                 let nblks = data.len().div_ceil(BLOCK_SIZE);

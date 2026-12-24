@@ -1,9 +1,9 @@
 # AGENTS.md (opreker)
 
 ## What this is
-- Pure-Rust CLI (`Cargo.toml`, edition 2024, library `src/lib.rs` with thin `src/main.rs` (`opreker`), `default-run = "opreker"`) plus a standalone Tauri v2 desktop workbench (`gui/` + `gui/src-tauri/`) for Android firmware, filesystem, bootloader, debugging, and device handling (`inspect`, `unpack`, `repack`, `dump`, `mount`, `umount`, `status`, `project`, `convert`, `simg2img`/`img2simg`/`split-sparse`, `merge-super`/`merge-qcom`/`merge-oplus`, `sdat2img`/`img2sdat`, `pack-payload`, `resize-ext4`, `trim-raw`, `patch-fstab`, `patch-contexts`, `selinux-audit`, `te2cil`, `magisk-patch`, `ksu-patch`, `lk-patch`, `port-rom`, `clean-vendor`, `detect-rom`, `hex-patch`, `elf-stub`, `extract-apex`, `check-deps`, `triage-logcat`, `triage-pstore`, `inspect-dex`, `avb-make-vbmeta`, `avb-add-hash-footer`, `adb`, `fastboot`, `mcp`).
+- Pure-Rust CLI (`Cargo.toml`, edition 2024, library `src/lib.rs` with thin `src/main.rs` (`opreker`), `default-run = "opreker"`) plus a standalone Tauri v2 desktop workbench (`gui/` + `gui/src-tauri/`) for Android firmware, filesystem, bootloader, debugging, and device handling (`inspect`, `unpack`, `repack`, `debloat`, `dump`, `mount`, `umount`, `status`, `project`, `convert`, `simg2img`/`img2simg`/`split-sparse`, `merge-super`/`merge-qcom`/`merge-oplus`, `sdat2img`/`img2sdat`, `pack-payload`, `resize-ext4`, `trim-raw`, `patch-fstab`, `patch-contexts`, `selinux-audit`, `te2cil`, `magisk-patch`, `ksu-patch`, `lk-patch`, `port-rom`, `clean-vendor`, `detect-rom`, `hex-patch`, `elf-stub`, `extract-apex`, `check-deps`, `triage-logcat`, `triage-pstore`, `inspect-dex`, `avb-make-vbmeta`, `avb-add-hash-footer`, `adb`, `fastboot`, `mcp`).
 - Module layout:
-  - `src/cli/` — CLI orchestration (`unpack.rs`, `dump.rs`)
+  - `src/cli/` — CLI orchestration (`unpack.rs`, `dump.rs`, `debloat.rs`)
   - `src/core/` — `baseline.rs`, `format.rs`, `inspect.rs`, `repack.rs`, `mount.rs`, `overlay.rs`, `workspace.rs`
   - `src/debug/` — pure-Rust bootloop triage & inspection (`deps.rs`, `logcat.rs`, `pstore.rs`, `dex.rs`)
   - `src/device/` — pure-Rust device transport (`adb.rs` via `adb_client`, `fastboot.rs` via `nusb`)
@@ -27,7 +27,7 @@
 - Integration test fixtures in `tests/lossless_repack.rs`, `tests/mount_repack.rs`, and `tests/ext4_format.rs` still invoke `mkfs.erofs`/`lpmake`/`mke2fs` to generate reference fixtures.
 
 ## Repo-specific invariants & conventions
-- **Lossless repack**: unchanged content must passthrough as identical bytes/SHA-256 (`config/baseline.json`, `config/.baseline.img`, per-partition hashes). `baseline::sha256_file` / `*_sha256` fields use BLAKE3—keep serialized field names compatible.
+- **Proof hashing is opt-in (`--hash`)**: normal `unpack`/`repack` skip content hashes; `--hash` records `config/baseline.json` + `.baseline.img` and enables hash-based lossless passthrough. Unchanged content must still pass through byte-identically when `--hash` is used. `baseline::sha256_file` / `*_sha256` fields use BLAKE3—keep serialized field names compatible.
 - **Unified project workspace**: `opreker project` manages projects under `$OPREKER_PROJECTS_DIR` (or `$XDG_DATA_HOME/opreker/projects`) with `workspace.json` (`last_project`, `recent_projects`) and `<project>/{project.json, origin/, work/, out/, logs/}`. Each unpacked target inside `work/` keeps its native `config/baseline.json` layout so `repack` and `status --json` remain compatible with both CLI and GUI.
 - **Boot/vendor_boot unpack**: auto-extracts ramdisk cpio (`ramdisk/`), DTB/DTBO (`dtb/entry_*.dtb` + `.dts`), `boot/ikconfig`, and `boot/avb.txt` by default (`--no-deep` to skip). `cpio_dir_fingerprint` tracks both manifest entries and newly added files.
 - **Memory & temp-dir hygiene**: always use `crate::util::temp::TempDir` (RAII + atomic counter, never PID-only temp dirs) and O(1) streaming (`ImageSource::copy_range_to`, `BufWriter`) for multi-GB image operations.

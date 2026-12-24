@@ -51,6 +51,7 @@ pub enum ErofsPayload {
     #[allow(dead_code)]
     Bytes(Vec<u8>),
     VolumeNid(u64),
+    VolumeRawNid(u64),
 }
 
 pub struct ErofsBuildEntry {
@@ -244,7 +245,7 @@ fn read_payload_bytes(
             f.read_to_end(&mut buf)?;
             Ok(buf)
         }
-        ErofsPayload::VolumeNid(nid) => {
+        ErofsPayload::VolumeNid(nid) | ErofsPayload::VolumeRawNid(nid) => {
             let v = vol.ok_or_else(|| anyhow::anyhow!("VolumeNid requires ErofsVolume"))?;
             vs.out.clear();
             v.read_file_by_nid_into(
@@ -637,6 +638,7 @@ pub fn build_erofs_image(
 
     // Step A1: Stream symlink payloads into data blocks.
     let mut reg_indices = Vec::new();
+    let mut raw_reg_indices = Vec::new();
     for (idx, node) in nodes.iter_mut().enumerate() {
         let ftype = node.mode & S_IFMT;
         if ftype == S_IFLNK {
@@ -677,7 +679,33 @@ pub fn build_erofs_image(
                 }
             }
         } else if ftype == S_IFREG {
-            reg_indices.push(idx);
+            if matches!(node.payload, ErofsPayload::VolumeRawNid(_)) {
+                raw_reg_indices.push(idx);
+            } else {
+                reg_indices.push(idx);
+            }
+        }
+    }
+
+    // Step A1b: Copy raw compressed/flat payloads directly from the source
+    // volume without decompression or recompression.
+    for idx in raw_reg_indices {
+        let nid = match nodes[idx].payload {
+            ErofsPayload::VolumeRawNid(nid) => nid,
+            _ => unreachable!(),
+        };
+        let vol = vol.ok_or_else(|| anyhow::anyhow!("VolumeRawNid requires ErofsVolume"))?;
+        let inline_overhead = EROFS_INODE_EXTENDED_SIZE + nodes[idx].xattr_blob.len();
+        let copied =
+            vol.copy_raw_regular_file(nid, &mut writer, &mut next_data_blk, inline_overhead)?;
+        let node = &mut nodes[idx];
+        node.size = copied.size;
+        node.datalayout = copied.datalayout;
+        node.u_raw = copied.u_raw;
+        node.inline_tail = copied.inline_tail;
+        node.comp_map = copied.comp_map;
+        if copied.used_lz4 {
+            used_lz4 = true;
         }
     }
 

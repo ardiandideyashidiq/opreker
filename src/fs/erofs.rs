@@ -124,6 +124,15 @@ pub struct ErofsVolume<'a> {
     xattr_prefixes: Vec<XattrPrefix>,
 }
 
+pub(crate) struct RawCopiedFile {
+    pub size: u64,
+    pub datalayout: u16,
+    pub u_raw: u32,
+    pub inline_tail: Vec<u8>,
+    pub comp_map: Vec<u8>,
+    pub used_lz4: bool,
+}
+
 #[derive(Default)]
 struct ExtractScratch {
     data: Vec<u8>,
@@ -1321,6 +1330,23 @@ impl<'a> ErofsVolume<'a> {
         self.read_dir_entries(&inode, &mut data_buf, &mut scratch, &mut comp_scratch)
     }
 
+    /// Extracts one file directly from the volume to `out_path` without
+    /// materializing the rest of the filesystem.
+    pub fn extract_file_by_nid(&self, nid: u64, out_path: &Path) -> Result<u64> {
+        let mut scratch = Vec::with_capacity(4096);
+        let inode = self.read_inode(nid, &mut scratch)?;
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = File::create(out_path)?;
+        let mut bufs = ExtractScratch::new();
+        self.extract_regular_file(&inode, &mut file, &mut bufs)?;
+        file.flush()?;
+        Ok(inode.size)
+    }
+
     /// Reads the full uncompressed contents of a regular file or symlink by NID.
     pub fn read_file_by_nid(&self, nid: u64) -> Result<Vec<u8>> {
         let mut scratch = Vec::with_capacity(256);
@@ -1360,6 +1386,291 @@ impl<'a> ErofsVolume<'a> {
         let mut shared_scratch = Vec::with_capacity(256);
         let inode = self.read_inode(nid, &mut scratch)?;
         self.read_xattrs(&inode, &mut scratch, &mut shared_scratch)
+    }
+
+    fn copy_physical_range<W: Write + ?Sized>(
+        &self,
+        offset: u64,
+        mut len: u64,
+        writer: &mut W,
+    ) -> Result<()> {
+        const CHUNK: usize = 1024 * 1024;
+        let mut scratch = Vec::with_capacity(CHUNK);
+        let mut off = offset;
+        while len > 0 {
+            let take = (len as usize).min(CHUNK);
+            let slice = self.reader.read_slice(off, take, &mut scratch)?;
+            writer.write_all(&slice)?;
+            off += take as u64;
+            len -= take as u64;
+        }
+        Ok(())
+    }
+
+    /// Copies a regular file's raw on-disk representation (compressed pclusters
+    /// or flat blocks) into `writer`, without decompressing or recompressing it.
+    /// Returns metadata for the new inode, with data block addresses assigned
+    /// from `next_data_blk`.
+    pub(crate) fn copy_raw_regular_file<W: Write + ?Sized>(
+        &self,
+        nid: u64,
+        writer: &mut W,
+        next_data_blk: &mut u32,
+        inline_overhead: usize,
+    ) -> Result<RawCopiedFile> {
+        let mut scratch = Vec::with_capacity(4096);
+        let inode = self.read_inode(nid, &mut scratch)?;
+        let blk_sz = self.sb.block_size;
+        let write_uncompressed =
+            |data: &[u8], writer: &mut W, next_data_blk: &mut u32| -> Result<RawCopiedFile> {
+                let blocks = data.len().div_ceil(blk_sz);
+                let u_raw = if blocks > 0 {
+                    let base = *next_data_blk;
+                    writer.write_all(data)?;
+                    let rem = data.len() % blk_sz;
+                    if rem != 0 {
+                        let pad = blk_sz - rem;
+                        writer.write_all(&vec![0u8; pad])?;
+                    }
+                    *next_data_blk += blocks as u32;
+                    base
+                } else {
+                    0
+                };
+                Ok(RawCopiedFile {
+                    size: data.len() as u64,
+                    datalayout: EROFS_INODE_FLAT_PLAIN,
+                    u_raw,
+                    inline_tail: Vec::new(),
+                    comp_map: Vec::new(),
+                    used_lz4: false,
+                })
+            };
+
+        match inode.datalayout {
+            EROFS_INODE_FLAT_PLAIN => {
+                let size = inode.size as usize;
+                if size == 0 {
+                    return write_uncompressed(&[], writer, next_data_blk);
+                }
+                let blocks = size.div_ceil(blk_sz);
+                let u_raw = *next_data_blk;
+                self.copy_physical_range(
+                    inode.u_raw as u64 * blk_sz as u64,
+                    (blocks * blk_sz) as u64,
+                    writer,
+                )?;
+                *next_data_blk += blocks as u32;
+                Ok(RawCopiedFile {
+                    size: inode.size,
+                    datalayout: EROFS_INODE_FLAT_PLAIN,
+                    u_raw,
+                    inline_tail: Vec::new(),
+                    comp_map: Vec::new(),
+                    used_lz4: false,
+                })
+            }
+            EROFS_INODE_FLAT_INLINE => {
+                let size = inode.size as usize;
+                let nblocks = size / blk_sz;
+                let tail = size % blk_sz;
+                let u_raw = if nblocks > 0 {
+                    let base = *next_data_blk;
+                    self.copy_physical_range(
+                        inode.u_raw as u64 * blk_sz as u64,
+                        (nblocks * blk_sz) as u64,
+                        writer,
+                    )?;
+                    *next_data_blk += nblocks as u32;
+                    base
+                } else {
+                    0
+                };
+                let mut inline_tail = vec![0u8; tail];
+                if tail > 0 {
+                    let inline_off =
+                        inode.iloc + inode.inode_isize as u64 + inode.xattr_isize as u64;
+                    self.reader.read_at(inline_off, &mut inline_tail)?;
+                }
+                if tail > 0 && inline_overhead + tail <= blk_sz {
+                    Ok(RawCopiedFile {
+                        size: inode.size,
+                        datalayout: EROFS_INODE_FLAT_INLINE,
+                        u_raw,
+                        inline_tail,
+                        comp_map: Vec::new(),
+                        used_lz4: false,
+                    })
+                } else if tail > 0 {
+                    // Extended inode + xattrs no longer leave room for the inline
+                    // tail; promote it to one plain block instead.
+                    let base = if nblocks > 0 { u_raw } else { *next_data_blk };
+                    if nblocks == 0 {
+                        // No blocks were written yet.
+                        *next_data_blk = base;
+                    }
+                    writer.write_all(&inline_tail)?;
+                    let pad = blk_sz - tail;
+                    writer.write_all(&vec![0u8; pad])?;
+                    *next_data_blk += 1;
+                    Ok(RawCopiedFile {
+                        size: inode.size,
+                        datalayout: EROFS_INODE_FLAT_PLAIN,
+                        u_raw: base,
+                        inline_tail: Vec::new(),
+                        comp_map: Vec::new(),
+                        used_lz4: false,
+                    })
+                } else {
+                    Ok(RawCopiedFile {
+                        size: inode.size,
+                        datalayout: EROFS_INODE_FLAT_PLAIN,
+                        u_raw,
+                        inline_tail: Vec::new(),
+                        comp_map: Vec::new(),
+                        used_lz4: false,
+                    })
+                }
+            }
+            EROFS_INODE_CHUNK_BASED => {
+                let mut data = vec![0u8; inode.size as usize];
+                self.read_chunk_based(&inode, &mut data, &mut scratch)?;
+                write_uncompressed(&data, writer, next_data_blk)
+            }
+            EROFS_INODE_COMPRESSED_FULL | EROFS_INODE_COMPRESSED_COMPACT => {
+                let hdr_off =
+                    (inode.iloc + inode.inode_isize as u64 + inode.xattr_isize as u64 + 7) & !7;
+                let mut hdr8 = [0u8; 8];
+                self.reader.read_at(hdr_off, &mut hdr8)?;
+                let h_clusterbits = hdr8[7] & 0x07;
+                let lclustersize = blk_sz << h_clusterbits;
+                let totalidx = (inode.size as usize).div_ceil(lclustersize);
+                if totalidx == 0 {
+                    return write_uncompressed(&[], writer, next_data_blk);
+                }
+                let lclusters = if inode.datalayout == EROFS_INODE_COMPRESSED_FULL {
+                    let raw = self
+                        .reader
+                        .read_slice(hdr_off + 16, totalidx * 8, &mut scratch)?;
+                    let mut out = Vec::with_capacity(totalidx);
+                    for i in 0..totalidx {
+                        let off = i * 8;
+                        let advise = read_u16_le(&raw, off);
+                        out.push(DecodedLcluster {
+                            ltype: (advise & 0x03) as u8,
+                            clusterofs: read_u16_le(&raw, off + 2),
+                            blkaddr: read_u32_le(&raw, off + 4),
+                            cblkcnt: 0,
+                        });
+                    }
+                    out
+                } else {
+                    self.decode_compact_lclusters(
+                        hdr_off + 8,
+                        totalidx,
+                        read_u16_le(&hdr8, 4),
+                        &mut scratch,
+                    )?
+                };
+
+                // First validate pcluster sizes so we can fail before writing.
+                let mut heads = Vec::new();
+                let mut lcn = 0usize;
+                while lcn < totalidx {
+                    let lc = &lclusters[lcn];
+                    if lc.ltype == Z_EROFS_LCLUSTER_TYPE_NONHEAD {
+                        lcn += 1;
+                        continue;
+                    }
+                    let logical_start = lcn * lclustersize + lc.clusterofs as usize;
+                    if logical_start >= inode.size as usize {
+                        break;
+                    }
+                    let mut next_lcn = lcn + 1;
+                    let mut compressed_blocks = if lc.cblkcnt > 0 {
+                        lc.cblkcnt as usize
+                    } else {
+                        1usize
+                    };
+                    while next_lcn < totalidx
+                        && lclusters[next_lcn].ltype == Z_EROFS_LCLUSTER_TYPE_NONHEAD
+                    {
+                        if lc.cblkcnt == 0 && lclusters[next_lcn].cblkcnt > 0 {
+                            compressed_blocks = lclusters[next_lcn].cblkcnt as usize;
+                        }
+                        next_lcn += 1;
+                    }
+                    if compressed_blocks != 1 {
+                        bail!(
+                            "nid {nid}: multi-block compressed pcluster ({compressed_blocks} blocks) is not supported by raw debloat"
+                        );
+                    }
+                    heads.push((lcn, lc.blkaddr, next_lcn));
+                    lcn = next_lcn;
+                }
+
+                // Build a legacy full-index map in the new inode metadata.
+                let mut comp_map = vec![0u8; 16 + totalidx * 8];
+                comp_map[..8].copy_from_slice(&hdr8);
+                // We always emit the legacy full-index layout, so clear
+                // compact-index advice flags while keeping algorithm and
+                // lclusterbits from the original map header.
+                comp_map[4..6].fill(0);
+                if inode.datalayout == EROFS_INODE_COMPRESSED_FULL {
+                    let raw = self
+                        .reader
+                        .read_slice(hdr_off + 16, totalidx * 8, &mut scratch)?;
+                    comp_map[16..].copy_from_slice(&raw);
+                } else {
+                    let mut idx = 0usize;
+                    let mut lcn = 0usize;
+                    while lcn < totalidx {
+                        let lc = &lclusters[lcn];
+                        if lc.ltype == Z_EROFS_LCLUSTER_TYPE_NONHEAD {
+                            lcn += 1;
+                            continue;
+                        }
+                        let next_lcn = heads.get(idx).map_or(totalidx, |h| h.2);
+                        let off = 16 + lcn * 8;
+                        comp_map[off..off + 2].copy_from_slice(&(lc.ltype as u16).to_le_bytes());
+                        comp_map[off + 2..off + 4].copy_from_slice(&lc.clusterofs.to_le_bytes());
+                        let count = next_lcn - lcn;
+                        for d in 1..count {
+                            let nh = 16 + (lcn + d) * 8;
+                            comp_map[nh..nh + 2].copy_from_slice(
+                                &(Z_EROFS_LCLUSTER_TYPE_NONHEAD as u16).to_le_bytes(),
+                            );
+                            comp_map[nh + 4..nh + 6].copy_from_slice(&(d as u16).to_le_bytes());
+                            comp_map[nh + 6..nh + 8]
+                                .copy_from_slice(&((count - d) as u16).to_le_bytes());
+                        }
+                        idx += 1;
+                        lcn = next_lcn;
+                    }
+                }
+
+                for &(head_lcn, src_blk, _) in &heads {
+                    self.copy_physical_range(
+                        src_blk as u64 * blk_sz as u64,
+                        blk_sz as u64,
+                        writer,
+                    )?;
+                    let off = 16 + head_lcn * 8 + 4;
+                    comp_map[off..off + 4].copy_from_slice(&next_data_blk.to_le_bytes());
+                    *next_data_blk += 1;
+                }
+
+                Ok(RawCopiedFile {
+                    size: inode.size,
+                    datalayout: EROFS_INODE_COMPRESSED_FULL,
+                    u_raw: heads.len() as u32,
+                    inline_tail: Vec::new(),
+                    comp_map,
+                    used_lz4: true,
+                })
+            }
+            other => bail!("unsupported EROFS datalayout {other} for nid {nid}"),
+        }
     }
 
     /// Walks the EROFS tree in memory without extracting file payloads to disk,

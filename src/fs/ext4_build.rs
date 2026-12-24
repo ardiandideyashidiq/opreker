@@ -211,7 +211,9 @@ pub fn build_ext4_image(
             let sz = match &e.payload {
                 ErofsPayload::File(p) => fs::metadata(p)?.len(),
                 ErofsPayload::Bytes(b) => b.len() as u64,
-                ErofsPayload::None | ErofsPayload::VolumeNid(_) => 0,
+                ErofsPayload::None | ErofsPayload::VolumeNid(_) | ErofsPayload::VolumeRawNid(_) => {
+                    0
+                }
             };
             data_blocks_needed += sz.div_ceil(BLOCK_SIZE as u64);
         } else if ftype == S_IFLNK {
@@ -377,7 +379,9 @@ pub fn build_ext4_image(
             let data = match &entry_by_ino[&ino].payload {
                 ErofsPayload::File(p) => fs::read(p)?,
                 ErofsPayload::Bytes(b) => b.clone(),
-                ErofsPayload::None | ErofsPayload::VolumeNid(_) => Vec::new(),
+                ErofsPayload::None | ErofsPayload::VolumeNid(_) | ErofsPayload::VolumeRawNid(_) => {
+                    Vec::new()
+                }
             };
             let sz = data.len() as u64;
             raw_ino[4..8].copy_from_slice(&(sz as u32).to_le_bytes());

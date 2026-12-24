@@ -708,6 +708,15 @@ fn decode_png_to_bgra(png: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub fn unpack_logo(image_path: &Path, src: &ImageSource, out_dir: &Path) -> Result<()> {
+    unpack_logo_with_hash(image_path, src, out_dir, false)
+}
+
+pub fn unpack_logo_with_hash(
+    image_path: &Path,
+    src: &ImageSource,
+    out_dir: &Path,
+    hash: bool,
+) -> Result<()> {
     let mut data = vec![0u8; src.len() as usize];
     src.read_at(0, &mut data)?;
     let mut parsed = parse_logo_bytes(&data)?;
@@ -727,14 +736,18 @@ pub fn unpack_logo(image_path: &Path, src: &ImageSource, out_dir: &Path) -> Resu
                 let rel = format!("logo/chunk_{:02}.png", parsed.meta.chunks[i].index);
                 let path = out_dir.join(&rel);
                 fs::write(&path, &png)?;
-                let hash = blake3_hex(&png);
-                Ok((rel, hash, Some((w, h))))
+                let digest = if hash {
+                    blake3_hex(&png)
+                } else {
+                    String::new()
+                };
+                Ok((rel, digest, Some((w, h))))
             } else {
                 let rel = parsed.meta.chunks[i].file.clone();
                 let path = out_dir.join(&rel);
                 fs::write(&path, raw)?;
-                let hash = blake3_hex(raw);
-                Ok((rel, hash, None))
+                let digest = if hash { blake3_hex(raw) } else { String::new() };
+                Ok((rel, digest, None))
             }
         })
         .collect::<Result<Vec<_>>>()?;
@@ -751,7 +764,9 @@ pub fn unpack_logo(image_path: &Path, src: &ImageSource, out_dir: &Path) -> Resu
     if let Some(trailer_file) = &parsed.meta.trailer_file {
         let path = out_dir.join(trailer_file);
         fs::write(&path, &parsed.trailer)?;
-        file_hashes.insert(trailer_file.clone(), blake3_hex(&parsed.trailer));
+        if hash {
+            file_hashes.insert(trailer_file.clone(), blake3_hex(&parsed.trailer));
+        }
     }
     if parsed.meta.variant == "mkimg_part" {
         for (idx, part) in parsed.meta.parts.iter().enumerate() {
@@ -759,7 +774,9 @@ pub fn unpack_logo(image_path: &Path, src: &ImageSource, out_dir: &Path) -> Resu
                 let part_data = &parsed.part_datas[idx];
                 let path = out_dir.join(rel);
                 fs::write(&path, part_data)?;
-                file_hashes.insert(rel.clone(), blake3_hex(part_data));
+                if hash {
+                    file_hashes.insert(rel.clone(), blake3_hex(part_data));
+                }
             }
         }
     }
@@ -767,6 +784,9 @@ pub fn unpack_logo(image_path: &Path, src: &ImageSource, out_dir: &Path) -> Resu
     let meta_path = config_dir.join("logo.json");
     let meta_bytes = serde_json::to_vec_pretty(&parsed.meta)?;
     fs::write(&meta_path, &meta_bytes)?;
+    if !hash {
+        return Ok(());
+    }
     let original_sha256 = sha256_file(image_path)?;
     let baseline_img = config_dir.join(".baseline.img");
     copy_file_fast_verified(image_path, &baseline_img, Some(&original_sha256))?;
@@ -908,6 +928,10 @@ fn rebuild_logo(meta: &LogoMetadata, unpacked_dir: &Path) -> Result<Vec<u8>> {
 }
 
 pub fn repack_logo(unpacked_dir: &Path, out_path: &Path) -> Result<()> {
+    repack_logo_with_hash(unpacked_dir, out_path, false)
+}
+
+pub fn repack_logo_with_hash(unpacked_dir: &Path, out_path: &Path, hash: bool) -> Result<()> {
     let config_dir = unpacked_dir.join("config");
     let meta_path = config_dir.join("logo.json");
     let meta_bytes =
@@ -915,7 +939,7 @@ pub fn repack_logo(unpacked_dir: &Path, out_path: &Path) -> Result<()> {
     let meta: LogoMetadata = serde_json::from_slice(&meta_bytes)
         .with_context(|| format!("failed to parse {}", meta_path.display()))?;
     let baseline_path = config_dir.join("logo_baseline.json");
-    if baseline_path.is_file() {
+    if hash && baseline_path.is_file() {
         let baseline: LogoBaseline = serde_json::from_slice(&fs::read(&baseline_path)?)?;
         let baseline_img = config_dir.join(".baseline.img");
         let mut unchanged = baseline_img.is_file()

@@ -31,6 +31,9 @@ use tracing_subscriber::EnvFilter;
     about = "Pure-Rust Android firmware, filesystem, and bootloader toolkit"
 )]
 struct Cli {
+    /// Record proof hashes and check them during repack/status (disabled by default)
+    #[arg(long, global = true)]
+    hash: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -96,6 +99,32 @@ enum Commands {
         /// Override all filesystem entry timestamps (Unix epoch seconds, e.g. 1760268600)
         #[arg(long)]
         timestamp: Option<u64>,
+    },
+    /// Debloat an EROFS image surgically by removing paths without full unpack
+    Debloat {
+        /// Path to EROFS image
+        image: PathBuf,
+        /// Output image path (defaults to <image_stem>_debloat.img)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Path inside image to remove (repeatable or comma-separated)
+        #[arg(long = "remove", value_name = "PATH")]
+        remove: Vec<String>,
+        /// Show what would be removed without writing an image
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// List largest files inside the image instead of modifying it
+        #[arg(long, default_value_t = false)]
+        list: bool,
+        /// Number of largest files to display with --list
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+        /// Interactive APK selector with a removal-size target (e.g. 1g, 500m)
+        #[arg(long, value_name = "SIZE")]
+        target_size: Option<String>,
+        /// Extract file/directory directly from the image without rebuilding it
+        #[arg(long = "dump", value_name = "PATH")]
+        dump: Vec<String>,
     },
     /// Instantly mount a super.img or EROFS partition image via FUSE (with CoW delta overlay)
     Mount {
@@ -726,17 +755,17 @@ pub fn run() -> Result<()> {
             .init();
     }
 
-    dispatch(cli.command)
+    dispatch(cli.command, cli.hash)
 }
 
 /// Execute an `opreker` CLI command in-process from argument strings (without re-initializing tracing).
 pub fn run_with_args(args: &[String]) -> Result<()> {
     let cli =
         Cli::try_parse_from(std::iter::once("opreker").chain(args.iter().map(String::as_str)))?;
-    dispatch(cli.command)
+    dispatch(cli.command, cli.hash)
 }
 
-fn dispatch(command: Commands) -> Result<()> {
+fn dispatch(command: Commands, hash: bool) -> Result<()> {
     match command {
         Commands::Inspect { image, json } => inspect::run_inspect(&image, json),
         Commands::Unpack {
@@ -748,14 +777,17 @@ fn dispatch(command: Commands) -> Result<()> {
             no_verify,
             deep: _,
             no_deep,
-        } => cli::unpack::run_unpack(
+        } => cli::unpack::run_unpack_with_options(
             &image,
             out.as_deref(),
-            apply_xattrs,
-            jobs,
-            partitions.as_deref(),
-            !no_verify,
-            !no_deep,
+            cli::unpack::UnpackOptions {
+                apply_xattrs,
+                jobs,
+                partitions: partitions.as_deref(),
+                verify_payload: !no_verify,
+                deep: !no_deep,
+                hash,
+            },
         ),
         Commands::Repack {
             dir,
@@ -783,9 +815,29 @@ fn dispatch(command: Commands) -> Result<()> {
                     keep_partitions,
                     jobs,
                     timestamp,
+                    hash,
                 },
             )
         }
+        Commands::Debloat {
+            image,
+            out,
+            remove,
+            dry_run,
+            list,
+            top,
+            target_size,
+            dump,
+        } => cli::debloat::run_debloat(
+            &image,
+            out.as_deref(),
+            &remove,
+            dry_run,
+            list,
+            top,
+            target_size.as_deref(),
+            &dump,
+        ),
         Commands::Mount {
             image,
             mountpoint,
@@ -805,8 +857,8 @@ fn dispatch(command: Commands) -> Result<()> {
         } => mount::run_umount(&mountpoint, discard),
         Commands::Status { mountpoint, json } => {
             if json {
-                let v = repack::status_json(&mountpoint)?;
-                println!("{}", serde_json::to_string_pretty(&v)?);
+                let status_json = repack::status_json_with_hash(&mountpoint, hash)?;
+                println!("{}", serde_json::to_string_pretty(&status_json)?);
                 Ok(())
             } else {
                 mount::run_status(&mountpoint)
@@ -1037,7 +1089,7 @@ fn dispatch(command: Commands) -> Result<()> {
             out,
             resume,
             jobs,
-        } => cli::dump::run_dump(&input, out.as_deref(), resume, jobs).map(|_| ()),
+        } => cli::dump::run_dump_with_hash(&input, out.as_deref(), resume, jobs, hash).map(|_| ()),
         Commands::Fastboot { serial, action } => {
             let s = serial.as_deref();
             match action {

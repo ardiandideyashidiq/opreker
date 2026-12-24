@@ -287,6 +287,10 @@ const fn align4(x: usize) -> usize {
 pub type ParsedCpio = (CpioManifest, Vec<(String, Vec<u8>)>);
 
 pub fn parse_cpio(data: &[u8]) -> Result<ParsedCpio> {
+    parse_cpio_with_hash(data, false)
+}
+
+fn parse_cpio_with_hash(data: &[u8], hash: bool) -> Result<ParsedCpio> {
     let mut entries = Vec::new();
     let mut payloads = Vec::new();
     let mut pos = 0usize;
@@ -333,7 +337,7 @@ pub fn parse_cpio(data: &[u8]) -> Result<ParsedCpio> {
         }
         let path = sanitize_cpio_path(raw_name)?;
         let mode = hdr.fields[1];
-        let sha256 = if mode & S_IFMT == S_IFREG {
+        let sha256 = if hash && mode & S_IFMT == S_IFREG {
             Some(blake3_hex(payload))
         } else {
             None
@@ -366,7 +370,15 @@ pub fn parse_cpio(data: &[u8]) -> Result<ParsedCpio> {
 }
 
 pub fn extract_cpio(data: &[u8], out_dir: &Path) -> Result<(CpioManifest, RamdiskMetadata)> {
-    let (mut manifest, payloads) = parse_cpio(data)?;
+    extract_cpio_with_hash(data, out_dir, false)
+}
+
+pub fn extract_cpio_with_hash(
+    data: &[u8],
+    out_dir: &Path,
+    hash: bool,
+) -> Result<(CpioManifest, RamdiskMetadata)> {
+    let (mut manifest, payloads) = parse_cpio_with_hash(data, hash)?;
     fs::create_dir_all(out_dir)?;
     let mut seen_ino: HashMap<u32, PathBuf> = HashMap::new();
     for (entry, (_path, payload)) in manifest.entries.iter_mut().zip(payloads.iter()) {
@@ -419,7 +431,11 @@ pub fn extract_cpio(data: &[u8], out_dir: &Path) -> Result<(CpioManifest, Ramdis
             }
         }
     }
-    let fingerprint = cpio_dir_fingerprint(out_dir, &manifest)?;
+    let fingerprint = if hash {
+        cpio_dir_fingerprint(out_dir, &manifest)?
+    } else {
+        String::new()
+    };
     let meta = RamdiskMetadata {
         compression: Compression::None,
         uncompressed_size: data.len() as u64,
@@ -706,10 +722,20 @@ pub fn extract_ramdisk(
     manifest_path: &Path,
     compression_override: Option<Compression>,
 ) -> Result<(RamdiskMetadata, CpioManifest)> {
+    extract_ramdisk_with_hash(blob, out_dir, manifest_path, compression_override, false)
+}
+
+pub fn extract_ramdisk_with_hash(
+    blob: &[u8],
+    out_dir: &Path,
+    manifest_path: &Path,
+    compression_override: Option<Compression>,
+    hash: bool,
+) -> Result<(RamdiskMetadata, CpioManifest)> {
     let detected = detect_compression(blob);
     let compression = compression_override.unwrap_or(detected);
     let data = decompress(blob, compression)?;
-    let (manifest, mut meta) = extract_cpio(&data, out_dir)?;
+    let (manifest, mut meta) = extract_cpio_with_hash(&data, out_dir, hash)?;
     meta.compression = compression;
     meta.uncompressed_size = data.len() as u64;
     meta.manifest_relpath = manifest_path.to_string_lossy().to_string();
@@ -840,7 +866,7 @@ mod tests {
             assert_eq!(payloads[1].1, b"hello");
             assert_eq!(parsed.entries[1].mode, S_IFREG | 0o750);
         }
-        let (extracted_manifest, meta) = extract_cpio(&cpio, &dst).unwrap();
+        let (extracted_manifest, meta) = extract_cpio_with_hash(&cpio, &dst, true).unwrap();
         assert_eq!(extracted_manifest.entries.len(), 4);
         assert_eq!(fs::read(dst.join("init")).unwrap(), b"hello");
         assert_eq!(fs::read_link(dst.join("sbin")).unwrap(), Path::new("/init"));

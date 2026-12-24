@@ -62,6 +62,7 @@ fn ext4_unpack_inspect_and_lossless_repack() {
     let st = Command::new(opreker_bin())
         .args([
             "unpack",
+            "--hash",
             orig_img.to_str().unwrap(),
             "-o",
             unpacked.to_str().unwrap(),
@@ -91,6 +92,7 @@ fn ext4_unpack_inspect_and_lossless_repack() {
     let st = Command::new(opreker_bin())
         .args([
             "repack",
+            "--hash",
             unpacked.to_str().unwrap(),
             "-o",
             repacked.to_str().unwrap(),

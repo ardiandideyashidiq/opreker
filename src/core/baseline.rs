@@ -88,7 +88,7 @@ pub fn save_baseline_image_and_hash(src: &Path, dst: &Path) -> Result<(String, u
         .len();
 
     if is_same_inode(src, dst)? {
-        let hash = sha256_file(src)?;
+        let hash = hash_baseline_image(src)?;
         return Ok((hash, len));
     }
 
@@ -96,7 +96,7 @@ pub fn save_baseline_image_and_hash(src: &Path, dst: &Path) -> Result<(String, u
     let src_file = File::open(src).with_context(|| format!("failed to open {}", src.display()))?;
     if let Ok(dst_file) = File::create(dst) {
         if try_ficlone(&src_file, &dst_file) {
-            let hash = sha256_file(src)?;
+            let hash = hash_baseline_image(src)?;
             return Ok((hash, len));
         }
         drop(dst_file);
@@ -105,16 +105,32 @@ pub fn save_baseline_image_and_hash(src: &Path, dst: &Path) -> Result<(String, u
 
     // 2. Try hard link on same filesystem (0 bytes written, instant).
     if fs::hard_link(src, dst).is_ok() {
-        let hash = sha256_file(src)?;
+        let hash = hash_baseline_image(src)?;
         return Ok((hash, len));
     }
 
-    // 3. Fallback: in-kernel copy_file_range + parallel blake3 hash.
+    // 3. Fallback: in-kernel copy_file_range + streaming hash.
     let dst_file =
         File::create(dst).with_context(|| format!("failed to create {}", dst.display()))?;
     copy_file_range_all(&src_file, &dst_file, len)?;
-    let hash = sha256_file(src)?;
+    let hash = hash_baseline_image(src)?;
     Ok((hash, len))
+}
+
+fn hash_baseline_image(path: &Path) -> Result<String> {
+    // Avoid a second full-image mapping while the extraction mapping is alive.
+    let mut file = File::open(path)
+        .with_context(|| format!("failed to open {} for hashing", path.display()))?;
+    let mut buffer = vec![0; 1024 * 1024];
+    let mut hasher = blake3::Hasher::new();
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 pub fn copy_file_fast_verified(

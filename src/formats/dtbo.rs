@@ -188,6 +188,15 @@ pub fn inspect_dtbo(src: &ImageSource) -> Result<serde_json::Value> {
 }
 
 pub fn unpack_dtbo(image_path: &Path, src: &ImageSource, out_dir: &Path) -> Result<()> {
+    unpack_dtbo_with_hash(image_path, src, out_dir, false)
+}
+
+pub fn unpack_dtbo_with_hash(
+    image_path: &Path,
+    src: &ImageSource,
+    out_dir: &Path,
+    hash: bool,
+) -> Result<()> {
     let mut data = vec![0u8; src.len() as usize];
     src.read_at(0, &mut data)?;
     let (meta, blobs) = parse_dtbo_bytes(&data)?;
@@ -199,12 +208,17 @@ pub fn unpack_dtbo(image_path: &Path, src: &ImageSource, out_dir: &Path) -> Resu
     for (entry, blob) in meta.entries.iter().zip(blobs.iter()) {
         let path = out_dir.join(&entry.file);
         fs::write(&path, blob)?;
-        entry_hashes.insert(entry.file.clone(), blake3_hex(blob));
+        if hash {
+            entry_hashes.insert(entry.file.clone(), blake3_hex(blob));
+        }
     }
     let meta_path = config_dir.join("dtbo.json");
     let meta_bytes = serde_json::to_vec_pretty(&meta)?;
     fs::write(&meta_path, &meta_bytes)?;
 
+    if !hash {
+        return Ok(());
+    }
     let original_sha256 = sha256_file(image_path)?;
     let baseline_img = config_dir.join(".baseline.img");
     copy_file_fast_verified(image_path, &baseline_img, Some(&original_sha256))?;
@@ -303,6 +317,10 @@ pub(crate) fn rebuild_dtbo(
 }
 
 pub fn repack_dtbo(unpacked_dir: &Path, out_path: &Path) -> Result<()> {
+    repack_dtbo_with_hash(unpacked_dir, out_path, false)
+}
+
+pub fn repack_dtbo_with_hash(unpacked_dir: &Path, out_path: &Path, hash: bool) -> Result<()> {
     let config_dir = unpacked_dir.join("config");
     let meta_path = config_dir.join("dtbo.json");
     let meta_bytes =
@@ -310,7 +328,7 @@ pub fn repack_dtbo(unpacked_dir: &Path, out_path: &Path) -> Result<()> {
     let meta: DtboMetadata = serde_json::from_slice(&meta_bytes)
         .with_context(|| format!("failed to parse {}", meta_path.display()))?;
     let baseline_path = config_dir.join("dtbo_baseline.json");
-    if baseline_path.is_file() {
+    if hash && baseline_path.is_file() {
         let baseline: DtboBaseline = serde_json::from_slice(&fs::read(&baseline_path)?)?;
         let baseline_img = config_dir.join(".baseline.img");
         let mut unchanged = baseline_img.is_file()
@@ -426,14 +444,14 @@ mod tests {
         let file = File::open(&img_path).unwrap();
         let src = ImageSource::open(&file).unwrap();
         let out = work.join("unpacked");
-        unpack_dtbo(&img_path, &src, &out).unwrap();
+        unpack_dtbo_with_hash(&img_path, &src, &out, true).unwrap();
         let meta: DtboMetadata =
             serde_json::from_slice(&fs::read(out.join("config/dtbo.json")).unwrap()).unwrap();
         assert_eq!(meta.entries.len(), 2);
         assert_eq!(fs::read(out.join("dtbo/entry_0.dtb")).unwrap(), dtb0);
         assert_eq!(fs::read(out.join("dtbo/entry_1.dtb")).unwrap(), dtb1);
         let repacked = work.join("repacked.img");
-        repack_dtbo(&out, &repacked).unwrap();
+        repack_dtbo_with_hash(&out, &repacked, true).unwrap();
         assert_eq!(fs::read(&repacked).unwrap(), image);
 
         let mut edited = dtb1.clone();

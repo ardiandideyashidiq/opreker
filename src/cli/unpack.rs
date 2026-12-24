@@ -6,7 +6,10 @@ use crate::erofs::{ErofsVolume, FileManifestEntry};
 use crate::ext4::Ext4Volume;
 use crate::f2fs::F2fsVolume;
 use crate::format::ImageKind;
-use crate::lp::{LpMetadata, PartitionReader, extract_partition_raw_with_hash, parse_lp_metadata};
+use crate::lp::{
+    LpMetadata, PartitionReader, extract_partition_raw, extract_partition_raw_with_hash,
+    parse_lp_metadata,
+};
 use crate::sparse::ImageSource;
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
@@ -17,6 +20,15 @@ use std::path::Path;
 use std::time::Instant;
 use tracing::{info, warn};
 
+pub struct UnpackOptions<'a> {
+    pub apply_xattrs: bool,
+    pub jobs: Option<usize>,
+    pub partitions: Option<&'a str>,
+    pub verify_payload: bool,
+    pub deep: bool,
+    pub hash: bool,
+}
+
 pub fn run_unpack(
     image_path: &Path,
     out_opt: Option<&Path>,
@@ -26,6 +38,33 @@ pub fn run_unpack(
     verify_payload: bool,
     deep: bool,
 ) -> Result<()> {
+    run_unpack_with_options(
+        image_path,
+        out_opt,
+        UnpackOptions {
+            apply_xattrs,
+            jobs,
+            partitions,
+            verify_payload,
+            deep,
+            hash: false,
+        },
+    )
+}
+
+pub fn run_unpack_with_options(
+    image_path: &Path,
+    out_opt: Option<&Path>,
+    options: UnpackOptions<'_>,
+) -> Result<()> {
+    let UnpackOptions {
+        apply_xattrs,
+        jobs,
+        partitions,
+        verify_payload,
+        deep,
+        hash,
+    } = options;
     let total_t0 = Instant::now();
 
     if let Some(n) = jobs {
@@ -64,7 +103,7 @@ pub fn run_unpack(
             .join("super_layout.json")
             .is_file()
         {
-            unpack_super_dir(image_path, &out_dir, &config_dir, apply_xattrs)?;
+            unpack_super_dir(image_path, &out_dir, &config_dir, apply_xattrs, hash)?;
         } else {
             unpack_image_dir(
                 image_path,
@@ -73,6 +112,7 @@ pub fn run_unpack(
                 partitions,
                 verify_payload,
                 deep,
+                hash,
             )?;
         }
         info!(
@@ -112,17 +152,17 @@ pub fn run_unpack(
         } else {
             "boot"
         };
-        crate::boot::unpack_boot(image_path, &src, fmt, &out_dir, deep)?;
+        crate::boot::unpack_boot_with_hash(image_path, &src, fmt, &out_dir, deep, hash)?;
     } else if kind == ImageKind::Dtbo {
-        crate::dtbo::unpack_dtbo(image_path, &src, &out_dir)?;
+        crate::dtbo::unpack_dtbo_with_hash(image_path, &src, &out_dir, hash)?;
     } else if kind == ImageKind::Logo {
-        crate::logo::unpack_logo(image_path, &src, &out_dir)?;
+        crate::logo::unpack_logo_with_hash(image_path, &src, &out_dir, hash)?;
     } else if kind == ImageKind::Amlogic {
-        crate::amlogic::unpack_amlogic(image_path, &src, &out_dir)?;
+        crate::amlogic::unpack_amlogic_with_hash(image_path, &src, &out_dir, hash)?;
     } else if kind == ImageKind::Rockchip {
-        crate::rockchip::unpack_rockchip(image_path, &src, &out_dir)?;
+        crate::rockchip::unpack_rockchip_with_hash(image_path, &src, &out_dir, hash)?;
     } else if kind == ImageKind::Romfs {
-        crate::romfs::unpack_romfs(image_path, &src, &out_dir)?;
+        crate::romfs::unpack_romfs_with_hash(image_path, &src, &out_dir, hash)?;
     } else if kind == ImageKind::Squashfs {
         crate::squashfs::unpack_squashfs(image_path, &src, &out_dir)?;
     } else if kind == ImageKind::Splash {
@@ -156,9 +196,17 @@ pub fn run_unpack(
     } else if kind == ImageKind::Gpt {
         crate::vendor_fmt::unpack_gpt(&src, &out_dir)?;
     } else if let Ok(lp_meta) = parse_lp_metadata(&src) {
-        unpack_super(image_path, &out_dir, &config_dir, &src, &lp_meta)?;
+        unpack_super(
+            image_path,
+            &out_dir,
+            &config_dir,
+            &src,
+            &lp_meta,
+            hash,
+            jobs.unwrap_or(4),
+        )?;
     } else {
-        unpack_partition(image_path, &out_dir, &config_dir, &src, apply_xattrs)?;
+        unpack_partition(image_path, &out_dir, &config_dir, &src, apply_xattrs, hash)?;
     }
 
     info!(
@@ -175,8 +223,11 @@ fn unpack_super(
     config_dir: &Path,
     src: &ImageSource,
     lp_meta: &LpMetadata,
+    hash: bool,
+    max_writers: usize,
 ) -> Result<()> {
     let layout_path = config_dir.join("super_layout.json");
+    src.advise_sequential();
     let layout_file = BufWriter::new(File::create(&layout_path)?);
     serde_json::to_writer_pretty(layout_file, lp_meta)?;
 
@@ -185,6 +236,10 @@ fn unpack_super(
         .iter()
         .filter(|p| p.size_bytes > 0)
         .collect();
+    // Pair large partitions across writer lanes so neither writer sits idle
+    // behind a larger partition.
+    let mut scheduled = non_empty.clone();
+    scheduled.sort_by_key(|part| std::cmp::Reverse(part.size_bytes));
     info!(
         partitions = non_empty.len(),
         total_partitions = lp_meta.partitions.len(),
@@ -193,49 +248,77 @@ fn unpack_super(
 
     let t_base = Instant::now();
     let baseline_img_path = config_dir.join(".baseline.img");
-    let (part_baselines_res, (baseline_res, layout_sha_res)) = rayon::join(
-        || {
-            non_empty
-                .par_iter()
-                .map(|part| -> Result<PartitionBaseline> {
-                    let t_part = Instant::now();
-                    let part_img_path = out_dir.join(format!("{}.img", part.name));
-                    info!(
-                        partition = %part.name,
-                        size_mb = part.size_bytes / (1024 * 1024),
-                        out = %part_img_path.display(),
-                        "partition.extract.start"
-                    );
-                    let image_hash = extract_partition_raw_with_hash(src, part, &part_img_path)?;
-                    let pb = PartitionBaseline {
-                        name: part.name.clone(),
-                        dir_fingerprint: String::new(),
-                        manifest_sha256: String::new(),
-                        fs_config_sha256: String::new(),
-                        file_contexts_sha256: String::new(),
-                        image_sha256: Some(image_hash),
-                        image_size: Some(part.size_bytes),
-                    };
-                    info!(
-                        partition = %part.name,
-                        size_mb = part.size_bytes / (1024 * 1024),
-                        elapsed_ms = t_part.elapsed().as_millis(),
-                        "partition.extracted"
-                    );
-                    Ok(pb)
-                })
-                .collect::<Result<Vec<_>>>()
-        },
-        || {
-            rayon::join(
-                || save_baseline_image_and_hash(image_path, &baseline_img_path),
-                || sha256_file(&layout_path),
-            )
-        },
-    );
-    let part_baselines = part_baselines_res?;
-    let (original_sha256, original_size) = baseline_res?;
-    let super_layout_sha256 = layout_sha_res?;
+    // Bound competing streams independently of the CPU pool size. Two writers
+    // can overlap writeback without launching one disk stream per CPU. Keep
+    // the baseline pass separate from extraction.
+    let writer_count = max_writers.clamp(1, 2);
+    let mut lanes: Vec<Vec<_>> = vec![Vec::new(); writer_count];
+    let mut lane_bytes = vec![0u64; writer_count];
+    for &part in &scheduled {
+        let lane = lane_bytes
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, bytes)| **bytes)
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        lanes[lane].push(part);
+        lane_bytes[lane] += part.size_bytes;
+    }
+    let extract_lane = |parts: &[&crate::lp::LpPartition]| -> Result<Vec<PartitionBaseline>> {
+        let mut baselines = Vec::with_capacity(parts.len());
+        for part in parts {
+            let t_part = Instant::now();
+            let part_img_path = out_dir.join(format!("{}.img", part.name));
+            info!(
+                partition = %part.name,
+                size_mb = part.size_bytes / (1024 * 1024),
+                out = %part_img_path.display(),
+                "partition.extract.start"
+            );
+            let image_hash = if hash {
+                Some(extract_partition_raw_with_hash(src, part, &part_img_path)?)
+            } else {
+                extract_partition_raw(src, part, &part_img_path)?;
+                None
+            };
+            let pb = PartitionBaseline {
+                name: part.name.clone(),
+                dir_fingerprint: String::new(),
+                manifest_sha256: String::new(),
+                fs_config_sha256: String::new(),
+                file_contexts_sha256: String::new(),
+                image_sha256: image_hash,
+                image_size: Some(part.size_bytes),
+            };
+            info!(
+                partition = %part.name,
+                size_mb = part.size_bytes / (1024 * 1024),
+                elapsed_ms = t_part.elapsed().as_millis(),
+                "partition.extracted"
+            );
+            baselines.push(pb);
+        }
+        Ok(baselines)
+    };
+    let results: Vec<Result<Vec<PartitionBaseline>>> =
+        lanes.par_iter().map(|lane| extract_lane(lane)).collect();
+    let mut part_baselines = Vec::with_capacity(non_empty.len());
+    for lane in results {
+        part_baselines.extend(lane?);
+    }
+    part_baselines.sort_by_key(|pb| {
+        lp_meta
+            .partitions
+            .iter()
+            .position(|part| part.name == pb.name)
+            .unwrap_or(usize::MAX)
+    });
+    if !hash {
+        return Ok(());
+    }
+    let (original_sha256, original_size) =
+        save_baseline_image_and_hash(image_path, &baseline_img_path)?;
+    let super_layout_sha256 = sha256_file(&layout_path)?;
     let baseline = BaselineMetadata {
         version: 1,
         original_sha256: original_sha256.clone(),
@@ -263,6 +346,7 @@ fn unpack_image_dir(
     partitions: Option<&str>,
     verify_payload: bool,
     deep: bool,
+    hash: bool,
 ) -> Result<()> {
     let filter: Option<std::collections::HashSet<String>> = partitions.map(|raw| {
         raw.split(',')
@@ -359,14 +443,17 @@ fn unpack_image_dir(
             out = %target_out.display(),
             "dir.unpack.item.start"
         );
-        run_unpack(
+        run_unpack_with_options(
             img_path,
             Some(&target_out),
-            apply_xattrs,
-            None,
-            None,
-            verify_payload,
-            deep,
+            UnpackOptions {
+                apply_xattrs,
+                jobs: None,
+                partitions: None,
+                verify_payload,
+                deep,
+                hash,
+            },
         )?;
         unpacked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
@@ -386,6 +473,7 @@ fn unpack_super_dir(
     out_dir: &Path,
     out_config_dir: &Path,
     apply_xattrs: bool,
+    hash: bool,
 ) -> Result<()> {
     let src_config_dir = super_dir.join("config");
     let src_layout_path = src_config_dir.join("super_layout.json");
@@ -444,6 +532,10 @@ fn unpack_super_dir(
                     vol.extract_all(&part.name, &part_out, apply_xattrs)?
                 } else if kind == ImageKind::F2fs {
                     let vol = F2fsVolume::open(&reader)?;
+                    fs::write(
+                        out_config_dir.join(format!("f2fs_{}.json", part.name)),
+                        "{}\n",
+                    )?;
                     info!(partition = %part.name, "partition.unpack.start");
                     vol.extract_all(&part.name, &part_out)?
                 } else {
@@ -463,21 +555,29 @@ fn unpack_super_dir(
                 };
                 let count = manifests.len();
                 write_partition_metadata(out_config_dir, &part.name, &manifests)?;
-                let pb = compute_partition_baseline(out_config_dir, &part_out, &part.name)?;
+                let pb = if hash {
+                    Some(compute_partition_baseline(
+                        out_config_dir,
+                        &part_out,
+                        &part.name,
+                    )?)
+                } else {
+                    None
+                };
                 info!(
                     partition = %part.name,
                     entries = count,
                     elapsed_ms = t_part.elapsed().as_millis(),
                     "partition.unpacked"
                 );
-                Ok(Some(pb))
+                Ok(pb)
             })();
             res.transpose()
         })
         .collect::<Result<Vec<_>>>()?;
 
     let baseline_path = out_config_dir.join("baseline.json");
-    if baseline_path.is_file() {
+    if hash && baseline_path.is_file() {
         let mut baseline: BaselineMetadata = serde_json::from_reader(BufReader::new(
             File::open(&baseline_path)
                 .with_context(|| format!("failed to open {}", baseline_path.display()))?,
@@ -507,6 +607,7 @@ fn unpack_partition(
     config_dir: &Path,
     src: &ImageSource,
     apply_xattrs: bool,
+    hash: bool,
 ) -> Result<()> {
     let t_part = Instant::now();
     let reader = PartitionReader::from_whole_image(src);
@@ -526,6 +627,7 @@ fn unpack_partition(
         vol.extract_all(part_name, &part_out, apply_xattrs)?
     } else if kind == ImageKind::F2fs {
         let vol = F2fsVolume::open(&reader)?;
+        fs::write(config_dir.join("f2fs.json"), "{}\n")?;
         info!(partition = part_name, "partition.unpack.start");
         vol.extract_all(part_name, &part_out)?
     } else {
@@ -535,6 +637,9 @@ fn unpack_partition(
     };
     let count = manifests.len();
     write_partition_metadata(config_dir, part_name, &manifests)?;
+    if !hash {
+        return Ok(());
+    }
     let pb = compute_partition_baseline(config_dir, &part_out, part_name)?;
     let baseline_img_path = config_dir.join(".baseline.img");
     let (original_sha256, original_size) =

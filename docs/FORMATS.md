@@ -52,4 +52,4 @@ All format readers, extractors, and builders in `opreker` are implemented in **p
 
 ## Lossless Repack Invariant
 
-When `opreker unpack` extracts a `super.img`, partition image, `boot.img`, `dtbo.img`, or `logo.bin`, it records BLAKE3 baselines in `config/baseline.json` (and `config/.baseline.img` where needed). On `opreker repack`, any partition or component whose files have not changed is passed through **byte-for-byte identically**, preserving original checksums and avoiding unnecessary re-compression.
+When `opreker unpack --hash` extracts a `super.img`, partition image, `boot.img`, `dtbo.img`, or `logo.bin`, it records optional BLAKE3 proof baselines in `config/baseline.json` (and `config/.baseline.img` where needed). On `opreker repack --hash`, any partition or component whose files have not changed is passed through **byte-for-byte identically**, preserving original checksums and avoiding unnecessary re-compression. Without `--hash`, extraction and repacking skip content hashing, because ordinary editing workflows modify partitions anyway.

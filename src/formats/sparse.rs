@@ -49,6 +49,18 @@ pub enum ImageSource {
 }
 
 impl ImageSource {
+    /// Hint that extraction will consume the image in order rather than retain
+    /// its entire mapping as a random-access working set.
+    pub(crate) fn advise_sequential(&self) {
+        #[cfg(unix)]
+        {
+            let mmap = match self {
+                Self::Raw { mmap } | Self::Sparse { mmap, .. } => mmap,
+            };
+            let _ = mmap.advise(Advice::Sequential);
+        }
+    }
+
     /// Memory-maps the image file and, if Android sparse magic is present, indexes all chunks
     /// in memory without writing an intermediate raw file.
     pub fn open(file: &File) -> Result<Self> {

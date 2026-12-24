@@ -3,7 +3,7 @@ use crate::dtbo::{DtboMetadata, parse_dtbo_bytes, rebuild_dtbo};
 use crate::format::{BOOT_MAGIC, DTBO_MAGIC, VENDOR_BOOT_MAGIC};
 use crate::ramdisk::{
     Compression, CpioManifest, RamdiskMetadata, cpio_dir_fingerprint, detect_compression,
-    extract_ramdisk, is_cpio_blob, repack_ramdisk_from_dir,
+    is_cpio_blob, repack_ramdisk_from_dir,
 };
 use crate::sparse::ImageSource;
 use anyhow::{Context, Result, anyhow, bail};
@@ -217,7 +217,7 @@ fn push_component(
         file: format!("boot/{name}"),
         offset: start,
         size,
-        sha256: Some(blake3_hex(&data)),
+        sha256: None,
     });
     blobs.insert(name.to_string(), data);
     Ok(())
@@ -624,6 +624,7 @@ fn extract_deep_ramdisks(
     out_dir: &Path,
     meta: &mut BootMetadata,
     blobs: &HashMap<String, Vec<u8>>,
+    hash: bool,
 ) -> Result<()> {
     let targets: Vec<(String, String, String)> = if meta.format == "boot" {
         vec![(
@@ -660,7 +661,8 @@ fn extract_deep_ramdisks(
         }
         let dir = out_dir.join(&dir_rel);
         let manifest_path = out_dir.join(&manifest_rel);
-        let (mut rmeta, _manifest) = extract_ramdisk(blob, &dir, &manifest_path, None)?;
+        let (mut rmeta, _manifest) =
+            crate::ramdisk::extract_ramdisk_with_hash(blob, &dir, &manifest_path, None, hash)?;
         rmeta.dir_relpath = dir_rel.clone();
         rmeta.manifest_relpath = manifest_rel.clone();
         meta.ramdisks.push(RamdiskExtraction {
@@ -780,6 +782,7 @@ fn extract_deep_dtbs(
     out_dir: &Path,
     meta: &mut BootMetadata,
     blobs: &HashMap<String, Vec<u8>>,
+    hash: bool,
 ) -> Result<()> {
     let targets = [
         ("dtb", "dtb", "config/dtb.json"),
@@ -812,7 +815,11 @@ fn extract_deep_dtbs(
             }
             let manifest_bytes = serde_json::to_vec_pretty(&dtbo_meta)?;
             fs::write(&manifest_path, &manifest_bytes)?;
-            let fingerprint = hash_dtb_entries(out_dir, &manifest_bytes, &files)?;
+            let fingerprint = if hash {
+                hash_dtb_entries(out_dir, &manifest_bytes, &files)?
+            } else {
+                String::new()
+            };
             meta.dtbs.push(DtbExtraction {
                 component: component.to_string(),
                 kind: "dtbo".to_string(),
@@ -838,7 +845,11 @@ fn extract_deep_dtbs(
             };
             let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
             fs::write(&manifest_path, &manifest_bytes)?;
-            let fingerprint = hash_dtb_entries(out_dir, &manifest_bytes, &files)?;
+            let fingerprint = if hash {
+                hash_dtb_entries(out_dir, &manifest_bytes, &files)?
+            } else {
+                String::new()
+            };
             meta.dtbs.push(DtbExtraction {
                 component: component.to_string(),
                 kind: "fdt".to_string(),
@@ -860,6 +871,17 @@ pub fn unpack_boot(
     out_dir: &Path,
     deep: bool,
 ) -> Result<()> {
+    unpack_boot_with_hash(image_path, src, format, out_dir, deep, false)
+}
+
+pub fn unpack_boot_with_hash(
+    image_path: &Path,
+    src: &ImageSource,
+    format: &str,
+    out_dir: &Path,
+    deep: bool,
+    hash: bool,
+) -> Result<()> {
     let magic = match format {
         "vendor_boot" => VENDOR_BOOT_MAGIC,
         "boot" => BOOT_MAGIC,
@@ -877,8 +899,10 @@ pub fn unpack_boot(
     let header_path = out_dir.join(&meta.header_file);
     fs::write(&header_path, &header)?;
     let mut component_hashes = HashMap::new();
-    component_hashes.insert(meta.header_file.clone(), blake3_hex(&header));
-    for comp in &meta.components {
+    if hash {
+        component_hashes.insert(meta.header_file.clone(), blake3_hex(&header));
+    }
+    for comp in &mut meta.components {
         let blob = component_blobs
             .get(&comp.name)
             .ok_or_else(|| anyhow!("missing parsed component '{}'", comp.name))?;
@@ -887,11 +911,15 @@ pub fn unpack_boot(
             fs::create_dir_all(parent)?;
         }
         fs::write(&path, blob)?;
-        component_hashes.insert(comp.file.clone(), blake3_hex(blob));
+        if hash {
+            let digest = blake3_hex(blob);
+            comp.sha256 = Some(digest.clone());
+            component_hashes.insert(comp.file.clone(), digest);
+        }
     }
     if deep {
-        extract_deep_ramdisks(out_dir, &mut meta, &component_blobs)?;
-        extract_deep_dtbs(out_dir, &mut meta, &component_blobs)?;
+        extract_deep_ramdisks(out_dir, &mut meta, &component_blobs, hash)?;
+        extract_deep_dtbs(out_dir, &mut meta, &component_blobs, hash)?;
         if let Some(kernel) = component_blobs.get("kernel")
             && let Some(ikcfg) = crate::boot_artifacts::extract_ikconfig(kernel)
         {
@@ -908,6 +936,9 @@ pub fn unpack_boot(
     let meta_bytes = serde_json::to_vec_pretty(&meta)?;
     fs::write(&meta_path, &meta_bytes)?;
 
+    if !hash {
+        return Ok(());
+    }
     let original_sha256 = sha256_file(image_path)?;
     let baseline_img = config_dir.join(".baseline.img");
     copy_file_fast_verified(image_path, &baseline_img, Some(&original_sha256))?;
@@ -936,6 +967,7 @@ pub fn unpack_boot(
 fn component_bytes_map(
     meta: &BootMetadata,
     unpacked_dir: &Path,
+    hash: bool,
 ) -> Result<HashMap<String, Vec<u8>>> {
     let mut built = HashMap::new();
     for comp in &meta.components {
@@ -950,8 +982,10 @@ fn component_bytes_map(
                             manifest_path.display()
                         )
                     })?;
-                let fingerprint = cpio_dir_fingerprint(&dir, &manifest)?;
-                if fingerprint == extraction.metadata.dir_fingerprint {
+                if hash
+                    && !extraction.metadata.dir_fingerprint.is_empty()
+                    && cpio_dir_fingerprint(&dir, &manifest)? == extraction.metadata.dir_fingerprint
+                {
                     built.insert(comp.name.clone(), fs::read(unpacked_dir.join(&comp.file))?);
                 } else {
                     info!(component = %comp.name, "ramdisk.repack.changed");
@@ -966,8 +1000,11 @@ fn component_bytes_map(
             let dir = unpacked_dir.join(&extraction.dir_relpath);
             let manifest_path = unpacked_dir.join(&extraction.manifest_relpath);
             if manifest_path.is_file() && dir.is_dir() {
-                let fingerprint = dtb_dir_fingerprint(unpacked_dir, &manifest_path, extraction)?;
-                if fingerprint == extraction.dir_fingerprint {
+                if hash
+                    && !extraction.dir_fingerprint.is_empty()
+                    && dtb_dir_fingerprint(unpacked_dir, &manifest_path, extraction)?
+                        == extraction.dir_fingerprint
+                {
                     built.insert(comp.name.clone(), fs::read(unpacked_dir.join(&comp.file))?);
                 } else {
                     info!(component = %comp.name, kind = %extraction.kind, "dtb.repack.changed");
@@ -1223,6 +1260,10 @@ fn boot_is_unmodified(
 }
 
 pub fn repack_boot(unpacked_dir: &Path, out_path: &Path) -> Result<()> {
+    repack_boot_with_hash(unpacked_dir, out_path, false)
+}
+
+pub fn repack_boot_with_hash(unpacked_dir: &Path, out_path: &Path, hash: bool) -> Result<()> {
     let config_dir = unpacked_dir.join("config");
     let meta_path = config_dir.join("boot.json");
     let meta_bytes =
@@ -1230,7 +1271,7 @@ pub fn repack_boot(unpacked_dir: &Path, out_path: &Path) -> Result<()> {
     let meta: BootMetadata = serde_json::from_slice(&meta_bytes)
         .with_context(|| format!("failed to parse {}", meta_path.display()))?;
     let baseline_path = config_dir.join("boot_baseline.json");
-    if baseline_path.is_file() {
+    if hash && baseline_path.is_file() {
         let baseline: BootBaseline = serde_json::from_slice(&fs::read(&baseline_path)?)?;
         let baseline_img = config_dir.join(".baseline.img");
         if baseline_img.is_file()
@@ -1254,7 +1295,7 @@ pub fn repack_boot(unpacked_dir: &Path, out_path: &Path) -> Result<()> {
     let header_path = unpacked_dir.join(&meta.header_file);
     let header = fs::read(&header_path)
         .with_context(|| format!("failed to read {}", header_path.display()))?;
-    let built = component_bytes_map(&meta, unpacked_dir)?;
+    let built = component_bytes_map(&meta, unpacked_dir, hash)?;
     let bytes = rebuild_image_bytes(&meta, header, &built)?;
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
@@ -1344,14 +1385,14 @@ mod tests {
         let file = File::open(&img_path).unwrap();
         let src = ImageSource::open(&file).unwrap();
         let out = work.join("unpacked");
-        unpack_boot(&img_path, &src, "boot", &out, true).unwrap();
+        unpack_boot_with_hash(&img_path, &src, "boot", &out, true, true).unwrap();
         assert_eq!(fs::read(out.join("boot/kernel")).unwrap(), kernel);
         assert!(out.join("config/boot.json").is_file());
         assert!(out.join("config/ramdisk.json").is_file());
         assert_eq!(fs::read(out.join("ramdisk/init")).unwrap(), b"echo hi\n");
 
         let repacked = work.join("repacked.img");
-        repack_boot(&out, &repacked).unwrap();
+        repack_boot_with_hash(&out, &repacked, true).unwrap();
         assert_eq!(fs::read(&repacked).unwrap(), fs::read(&img_path).unwrap());
 
         // Modify deep ramdisk content and check the rebuilt image picks it up.

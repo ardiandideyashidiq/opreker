@@ -87,6 +87,9 @@ struct InspectParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct UnpackParams {
+    /// Record optional proof hashes and a lossless baseline (default false)
+    #[serde(default)]
+    hash: bool,
     /// Path to image or firmware package (super, erofs, ext4, f2fs, boot, vendor_boot, dtbo, payload, logo, splash, kdz, pac, ofp, ozip, etc.)
     image: PathBuf,
     /// Optional output directory
@@ -106,6 +109,9 @@ struct UnpackParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct RepackParams {
+    /// Check proof hashes to enable unchanged-image reuse (default false)
+    #[serde(default)]
+    hash: bool,
     /// Path to unpacked directory or FUSE mountpoint
     dir: PathBuf,
     /// Optional output image path
@@ -119,6 +125,30 @@ struct RepackParams {
     keep_partitions: bool,
     /// Override all filesystem entry timestamps (Unix epoch seconds)
     timestamp: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct DebloatParams {
+    /// Path to raw EROFS image
+    image: PathBuf,
+    /// Optional output image path (default <image_stem>_debloat.img)
+    out: Option<PathBuf>,
+    /// Paths inside the image to remove (repeatable or comma-separated)
+    #[serde(default)]
+    remove: Vec<String>,
+    /// Show what would be removed without writing an image
+    #[serde(default)]
+    dry_run: bool,
+    /// List largest files instead of modifying the image
+    #[serde(default)]
+    list: bool,
+    /// Number of largest files to show with list
+    top: Option<usize>,
+    /// Interactive APK selector target size (e.g. 1g); requires a TTY
+    target_size: Option<String>,
+    /// Paths to extract directly from the image (repeatable or comma-separated)
+    #[serde(default)]
+    dump: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -143,6 +173,9 @@ struct UmountParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct StatusParams {
+    /// Compare proof hashes against a recorded baseline (default false)
+    #[serde(default)]
+    hash: bool,
     /// Mountpoint or unpacked workspace directory
     mountpoint: PathBuf,
     /// Return structured workspace/partition status JSON via repack::status_json
@@ -191,6 +224,9 @@ struct UnzipParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct DumpParams {
+    /// Record proof hashes during dump (default false)
+    #[serde(default)]
+    hash: bool,
     /// Firmware archive, payload.bin, or super.img
     input: PathBuf,
     /// Optional output directory
@@ -774,13 +810,13 @@ impl OprekerMcpServer {
 
     #[tool(
         name = "workspace_status",
-        description = "Show modified partitions and delta summary for an opreker FUSE mountpoint or unpacked workspace",
+        description = "Show modified partitions and delta summary for an opreker FUSE mountpoint or unpacked workspace. Set hash: true to compare recorded proof baselines.",
         annotations(read_only_hint = true, idempotent_hint = true)
     )]
     async fn workspace_status(&self, Parameters(p): Parameters<StatusParams>) -> CallToolResult {
         run_blocking("workspace_status", move || {
             if p.json {
-                repack::status_json(&p.mountpoint)
+                repack::status_json_with_hash(&p.mountpoint, p.hash)
             } else {
                 mount::run_status(&p.mountpoint)?;
                 Ok(json!({ "status": "ok", "mountpoint": p.mountpoint }))
@@ -873,7 +909,7 @@ impl OprekerMcpServer {
 
     #[tool(
         name = "unpack_image",
-        description = "Unpack an Android firmware, filesystem, or bootloader image (super, erofs, ext4, f2fs, boot, vendor_boot, dtbo, payload, logo, splash, kdz, pac, ofp, ozip, etc.)",
+        description = "Unpack an Android firmware, filesystem, or bootloader image (super, erofs, ext4, f2fs, boot, vendor_boot, dtbo, payload, logo, splash, kdz, pac, ofp, ozip, etc.). Super extraction uses up to two balanced partition writers, bounded hash/write windows, and periodic output syncs. Set hash: true to record optional proof baselines.",
         annotations(read_only_hint = false)
     )]
     async fn unpack_image(&self, Parameters(p): Parameters<UnpackParams>) -> CallToolResult {
@@ -881,14 +917,17 @@ impl OprekerMcpServer {
             return e;
         }
         run_blocking("unpack_image", move || {
-            cli::unpack::run_unpack(
+            cli::unpack::run_unpack_with_options(
                 &p.image,
                 p.out.as_deref(),
-                p.apply_xattrs,
-                None,
-                p.partitions.as_deref(),
-                p.verify,
-                p.deep,
+                cli::unpack::UnpackOptions {
+                    apply_xattrs: p.apply_xattrs,
+                    jobs: None,
+                    partitions: p.partitions.as_deref(),
+                    verify_payload: p.verify,
+                    deep: p.deep,
+                    hash: p.hash,
+                },
             )?;
             Ok(json!({
                 "status": "ok",
@@ -901,7 +940,7 @@ impl OprekerMcpServer {
 
     #[tool(
         name = "repack_image",
-        description = "Repack an unpacked directory or FUSE mountpoint back into an Android image (lossless passthrough when unmodified)",
+        description = "Repack an unpacked directory or FUSE mountpoint back into an Android image. Set hash: true to check proof baselines and enable unchanged-image lossless passthrough.",
         annotations(read_only_hint = false)
     )]
     async fn repack_image(&self, Parameters(p): Parameters<RepackParams>) -> CallToolResult {
@@ -918,6 +957,7 @@ impl OprekerMcpServer {
                     keep_partitions: p.keep_partitions,
                     jobs: None,
                     timestamp: p.timestamp,
+                    hash: p.hash,
                 },
             )?;
             Ok(json!({
@@ -931,7 +971,7 @@ impl OprekerMcpServer {
 
     #[tool(
         name = "dump_firmware",
-        description = "Run one-shot firmware dump pipeline (archive -> sdat/payload/super -> partitions + device_info.json + all_files.txt)",
+        description = "Run one-shot firmware dump pipeline (archive -> sdat/payload/super -> partitions + device_info.json + all_files.txt). Set hash: true to record optional proof baselines.",
         annotations(read_only_hint = false)
     )]
     async fn dump_firmware(&self, Parameters(p): Parameters<DumpParams>) -> CallToolResult {
@@ -939,7 +979,7 @@ impl OprekerMcpServer {
             return e;
         }
         run_blocking("dump_firmware", move || {
-            cli::dump::run_dump(&p.input, p.out.as_deref(), p.resume, None)?;
+            cli::dump::run_dump_with_hash(&p.input, p.out.as_deref(), p.resume, None, p.hash)?;
             Ok(json!({
                 "status": "ok",
                 "input": p.input,
@@ -970,6 +1010,30 @@ impl OprekerMcpServer {
     }
 
     // --- FUSE Mount ---
+
+    #[tool(
+        name = "debloat_image",
+        description = "Debloat a raw EROFS image by removing selected files/directories and rebuilding metadata while copying retained payload/clusters verbatim (no full unpack or recompression). Use list: true to inspect largest files, target_size for the interactive TTY APK selector, or dump to extract paths directly.",
+        annotations(read_only_hint = false)
+    )]
+    async fn debloat_image(&self, Parameters(p): Parameters<DebloatParams>) -> CallToolResult {
+        if let Err(e) = self.require_write("debloat_image") {
+            return e;
+        }
+        run_blocking("debloat_image", move || {
+            cli::debloat::debloat_erofs_image(
+                &p.image,
+                p.out.as_deref(),
+                &p.remove,
+                p.dry_run,
+                p.list,
+                p.top.unwrap_or(20),
+                p.target_size.as_deref(),
+                &p.dump,
+            )
+        })
+        .await
+    }
 
     #[tool(
         name = "mount_image",

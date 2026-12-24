@@ -87,7 +87,7 @@ All tool errors return structured JSON in `structuredContent`:
 | Tool | Read-Only | Description |
 | --- | --- | --- |
 | `inspect_image` | Yes | Detect image format and return full structured metadata JSON (LP partitions, boot headers, AVB, ext4/f2fs/erofs, payload, vendor containers). |
-| `workspace_status` | Yes | Show modified partitions and delta summary for a FUSE mountpoint or unpacked workspace (supports `json: true` for structured `status_json`). |
+| `workspace_status` | Yes | Show modified partitions and delta summary for a FUSE mountpoint or unpacked workspace (supports `json: true` for structured `status_json`; set `hash: true` to compare recorded proof baselines). |
 | `project_init` | No | Initialize a new ROM project workspace (`origin/`, `work/`, `out/`, `logs/`) and record it in `workspace.json`. |
 | `project_list` | Yes | List project workspaces and recent workspace history from `workspace.json`. |
 | `project_open` | No | Open an existing project workspace and update `updated_at` and recents. |
@@ -97,9 +97,10 @@ All tool errors return structured JSON in `structuredContent`:
 ### Extraction, Repacking, Dumping & Mounting
 | Tool | Read-Only | Description |
 | --- | --- | --- |
-| `unpack_image` | No | Unpack any supported firmware, filesystem, or bootloader image (auto-extracts boot ramdisk cpio, DTBs, `ikconfig`, and `avb.txt` when `deep: true`). |
-| `repack_image` | No | Lossless repack of an unpacked directory or FUSE mountpoint back into an image (supports `timestamp` override for fixed mtimes). |
-| `dump_firmware` | No | One-shot dump pipeline (`archive -> sdat/payload/super -> partitions + device_info.json + all_files.txt`). |
+| `unpack_image` | No | Unpack any supported firmware, filesystem, or bootloader image (auto-extracts boot ramdisk cpio, DTBs, `ikconfig`, and `avb.txt` when `deep: true`). Super extraction uses up to two balanced partition writers, bounded hash/write windows, and periodic output syncs. Set `hash: true` to record optional proof baselines. |
+| `repack_image` | No | Lossless repack of an unpacked directory or FUSE mountpoint back into an image (supports `timestamp` override for fixed mtimes; set `hash: true` to check proof baselines and enable unchanged-image passthrough). |
+| `debloat_image` | No | Remove selected paths from a raw EROFS image while copying retained payload/compressed clusters verbatim; `list: true` shows largest files, `target_size` requests the interactive APK selector, `dump` extracts paths directly. |
+| `dump_firmware` | No | One-shot dump pipeline (`archive -> sdat/payload/super -> partitions + device_info.json + all_files.txt`). Set `hash: true` to record optional proof baselines. |
 | `unzip_archive` | No | Extract `.zip`, `.tar`, `.tar.gz`, `.tar.md5`, `.7z`, and `.ozip` archives. |
 | `mount_image` | Conditional | Mount `super.img` or EROFS via FUSE with CoW delta overlay (`ro: true` allowed in `--read-only`). |
 | `umount_image` | No | Unmount an `opreker` FUSE mountpoint (optionally `discard: true` to remove delta state). |
@@ -176,4 +177,4 @@ All tool errors return structured JSON in `structuredContent`:
 1. **Always start with `inspect_image`** to detect the exact container/filesystem type before unpacking.
 2. **Unpack or dump**: use `unpack_image` for single images/partitions or `dump_firmware` for full OTA/vendor packages.
 3. **Modify / Patch**: apply `patch_fstab`, `patch_contexts`, `magisk_patch`, `ksu_patch`, `lk_patch`, or edit extracted files directly.
-4. **Repack losslessly**: call `repack_image` — unchanged partitions pass through byte-for-byte identically via `config/baseline.json`.
+4. **Repack (optionally prove losslessness)**: call `repack_image` — with `hash: true` on both unpack and repack, unchanged partitions pass through byte-for-byte identically via `config/baseline.json`. Without hashing, partitions are rebuilt from files and metadata.

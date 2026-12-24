@@ -37,6 +37,7 @@ pub struct RepackOptions<'a> {
     pub keep_partitions: bool,
     pub jobs: Option<usize>,
     pub timestamp: Option<u64>,
+    pub hash: bool,
 }
 
 #[allow(dead_code)]
@@ -57,6 +58,7 @@ pub fn run_repack(
             keep_partitions,
             jobs,
             timestamp: None,
+            hash: false,
         },
     )
 }
@@ -69,6 +71,7 @@ pub fn run_repack_with_options(unpacked_dir: &Path, opts: RepackOptions<'_>) -> 
         keep_partitions,
         jobs,
         timestamp,
+        hash,
     } = opts;
     let total_t0 = Instant::now();
 
@@ -103,27 +106,51 @@ pub fn run_repack_with_options(unpacked_dir: &Path, opts: RepackOptions<'_>) -> 
         &'static str,
         &'static str,
         &'static str,
-        fn(&Path, &Path) -> Result<()>,
+        fn(&Path, &Path, bool) -> Result<()>,
     );
     const CONFIG_REPACKERS: &[ConfigRepacker] = &[
-        ("boot.json", "boot", "img", crate::boot::repack_boot),
-        ("dtbo.json", "dtbo", "img", crate::dtbo::repack_dtbo),
-        ("logo.json", "logo", "img", crate::logo::repack_logo),
-        ("kdz.json", "firmware", "kdz", crate::kdz::repack_kdz),
-        ("dz.json", "firmware", "dz", crate::kdz::repack_dz),
+        (
+            "boot.json",
+            "boot",
+            "img",
+            crate::boot::repack_boot_with_hash,
+        ),
+        (
+            "dtbo.json",
+            "dtbo",
+            "img",
+            crate::dtbo::repack_dtbo_with_hash,
+        ),
+        (
+            "logo.json",
+            "logo",
+            "img",
+            crate::logo::repack_logo_with_hash,
+        ),
+        ("kdz.json", "firmware", "kdz", |dir, out, _| {
+            crate::kdz::repack_kdz(dir, out)
+        }),
+        ("dz.json", "firmware", "dz", |dir, out, _| {
+            crate::kdz::repack_dz(dir, out)
+        }),
         (
             "amlogic.json",
             "amlogic",
             "img",
-            crate::amlogic::repack_amlogic,
+            crate::amlogic::repack_amlogic_with_hash,
         ),
         (
             "rockchip.json",
             "rockchip",
             "img",
-            crate::rockchip::repack_rockchip,
+            crate::rockchip::repack_rockchip_with_hash,
         ),
-        ("romfs.json", "romfs", "img", crate::romfs::repack_romfs),
+        (
+            "romfs.json",
+            "romfs",
+            "img",
+            crate::romfs::repack_romfs_with_hash,
+        ),
     ];
     for &(cfg_file, fallback_stem, ext, repack_fn) in CONFIG_REPACKERS {
         if config_dir.join(cfg_file).is_file() {
@@ -140,7 +167,7 @@ pub fn run_repack_with_options(unpacked_dir: &Path, opts: RepackOptions<'_>) -> 
                             .unwrap_or(fallback_stem)
                     )),
             };
-            return repack_fn(unpacked_dir, &out_path_buf);
+            return repack_fn(unpacked_dir, &out_path_buf, hash);
         }
     }
 
@@ -192,7 +219,8 @@ pub fn run_repack_with_options(unpacked_dir: &Path, opts: RepackOptions<'_>) -> 
             }
             let pb = &b.partitions[0];
             let part_dir = unpacked_dir.join(&pb.name);
-            let unmodified = compress_override.is_none()
+            let unmodified = hash
+                && compress_override.is_none()
                 && timestamp.is_none()
                 && is_partition_unmodified(&config_dir, &part_dir, pb)?;
             if unmodified && sparse == b.original_is_sparse {
@@ -239,6 +267,35 @@ pub fn run_repack_with_options(unpacked_dir: &Path, opts: RepackOptions<'_>) -> 
             );
             return Ok(());
         }
+        // Normal editing workspaces retain the manifest and Android metadata
+        // without a proof baseline. Discover that single-partition layout.
+        if config_dir.is_dir() {
+            let mut manifests = Vec::new();
+            for entry in fs::read_dir(&config_dir)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file()
+                    && let Some(name) = entry.file_name().to_str()
+                    && let Some(part_name) = name.strip_suffix("_manifest.json")
+                {
+                    manifests.push((part_name.to_string(), entry.path()));
+                }
+            }
+            if let [(part_name, manifest_path)] = manifests.as_slice() {
+                return run_repack_partition_in_super(
+                    &unpacked_dir.join(part_name),
+                    unpacked_dir,
+                    &config_dir,
+                    part_name,
+                    manifest_path,
+                    out_path,
+                    compress_override,
+                    sparse_override,
+                    timestamp,
+                    total_t0,
+                    hash,
+                );
+            }
+        }
         if let Some(parent_dir) = unpacked_dir.parent()
             && let Some(part_name) = unpacked_dir.file_name().and_then(|s| s.to_str())
         {
@@ -264,6 +321,7 @@ pub fn run_repack_with_options(unpacked_dir: &Path, opts: RepackOptions<'_>) -> 
                     sparse_override,
                     timestamp,
                     total_t0,
+                    hash,
                 );
             }
         }
@@ -300,7 +358,8 @@ pub fn run_repack_with_options(unpacked_dir: &Path, opts: RepackOptions<'_>) -> 
     let mut unmodified_parts: HashSet<String> = HashSet::new();
     let mut super_layout_unchanged = false;
 
-    if let Some((ref b, _)) = baseline_ctx
+    if hash
+        && let Some((ref b, _)) = baseline_ctx
         && compress_override.is_none()
         && timestamp.is_none()
         && b.is_super
@@ -709,16 +768,12 @@ fn apply_timestamp_override(entries: &mut [ErofsBuildEntry], timestamp: Option<u
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_erofs_from_manifest(
+fn collect_entries_from_manifest(
     part_name: &str,
     config_dir: &Path,
     part_dir: &Path,
     manifests: &[FileManifestEntry],
-    out_img: &Path,
-    compress: &str,
-    _workers: usize,
-    timestamp: Option<u64>,
-) -> Result<()> {
+) -> Result<Vec<ErofsBuildEntry>> {
     let fs_cfg = load_fs_config(config_dir, part_name);
     let fc = load_file_contexts(config_dir, part_name);
     let selinux_by_parent = build_selinux_by_parent(manifests, &fc);
@@ -781,9 +836,48 @@ fn build_erofs_from_manifest(
         &selinux_by_parent,
         &mut entries,
     )?;
+    Ok(entries)
+}
 
+#[allow(clippy::too_many_arguments)]
+fn build_from_manifest(
+    part_name: &str,
+    config_dir: &Path,
+    part_dir: &Path,
+    manifests: &[FileManifestEntry],
+    out_img: &Path,
+    compress: &str,
+    timestamp: Option<u64>,
+) -> Result<()> {
+    let mut entries = collect_entries_from_manifest(part_name, config_dir, part_dir, manifests)?;
     apply_timestamp_override(&mut entries, timestamp);
-    build_erofs_image(part_name, entries, None, out_img, compress)
+    if config_dir.join("ext4.json").is_file()
+        || config_dir.join(format!("ext4_{part_name}.json")).is_file()
+    {
+        crate::ext4_build::build_ext4_image(&entries, part_name, out_img, None).map(|_| ())
+    } else if config_dir.join("f2fs.json").is_file()
+        || config_dir.join(format!("f2fs_{part_name}.json")).is_file()
+    {
+        crate::f2fs_build::build_f2fs_image(&entries, part_name, out_img, None).map(|_| ())
+    } else {
+        build_erofs_image(part_name, entries, None, out_img, compress)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_erofs_from_manifest(
+    part_name: &str,
+    config_dir: &Path,
+    part_dir: &Path,
+    manifests: &[FileManifestEntry],
+    out_img: &Path,
+    compress: &str,
+    _workers: usize,
+    timestamp: Option<u64>,
+) -> Result<()> {
+    build_from_manifest(
+        part_name, config_dir, part_dir, manifests, out_img, compress, timestamp,
+    )
 }
 
 /// Collects `ErofsBuildEntry` items from a directory on disk, applying any `fs_config` and `file_contexts`
@@ -1591,13 +1685,14 @@ fn run_repack_partition_in_super(
     sparse_override: Option<bool>,
     timestamp: Option<u64>,
     total_t0: Instant,
+    hash: bool,
 ) -> Result<()> {
     if sparse_override == Some(true) {
         bail!("--sparse is not supported when rebuilding single-partition EROFS images");
     }
 
     let baseline_path = parent_config_dir.join("baseline.json");
-    if compress_override.is_none() && timestamp.is_none() && baseline_path.is_file() {
+    if hash && compress_override.is_none() && timestamp.is_none() && baseline_path.is_file() {
         let b: BaselineMetadata = serde_json::from_slice(&fs::read(&baseline_path)?)
             .with_context(|| format!("failed to parse {}", baseline_path.display()))?;
         if let Some(pb) = b.partitions.iter().find(|p| p.name == part_name)
@@ -1662,6 +1757,10 @@ fn run_repack_partition_in_super(
 
 /// Returns structured status JSON for a FUSE mountpoint or unpacked workspace directory.
 pub fn status_json(dir: &Path) -> Result<serde_json::Value> {
+    status_json_with_hash(dir, false)
+}
+
+pub fn status_json_with_hash(dir: &Path, hash: bool) -> Result<serde_json::Value> {
     use crate::overlay::summarize_delta;
     use serde_json::json;
 
@@ -1710,7 +1809,7 @@ pub fn status_json(dir: &Path) -> Result<serde_json::Value> {
     let baseline_path = config_dir.join("baseline.json");
 
     let parse_baseline = |path: &Path| -> Result<Option<(BaselineMetadata, bool)>> {
-        if !path.is_file() {
+        if !hash || !path.is_file() {
             return Ok(None);
         }
         let b: BaselineMetadata = serde_json::from_slice(&fs::read(path)?)
@@ -1809,13 +1908,15 @@ pub fn status_json(dir: &Path) -> Result<serde_json::Value> {
             } else {
                 all_clean = false;
                 (
-                    "modified",
+                    if hash { "modified" } else { "unchecked" },
                     json!({
                         "size_bytes": part.size_bytes,
                         "unpacked_dir": has_dir,
                         "has_manifest": has_manifest,
                         "raw_image": has_img,
-                        "reason": if baseline_opt.is_some() {
+                        "reason": if !hash {
+                            "proof hashing disabled; use --hash to compare a recorded baseline"
+                        } else if baseline_opt.is_some() {
                             "partition missing from baseline"
                         } else {
                             "no baseline.json"
@@ -1847,7 +1948,8 @@ pub fn status_json(dir: &Path) -> Result<serde_json::Value> {
         }));
     }
 
-    if let Some((b, baseline_img_ok)) = parse_baseline(&baseline_path)?
+    if hash
+        && let Some((b, baseline_img_ok)) = parse_baseline(&baseline_path)?
         && !b.is_super
         && b.partitions.len() == 1
     {
@@ -1906,6 +2008,41 @@ pub fn status_json(dir: &Path) -> Result<serde_json::Value> {
         }
     }
 
+    if config_dir.is_dir() {
+        let mut manifests = Vec::new();
+        for entry in fs::read_dir(&config_dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file()
+                && let Some(name) = entry.file_name().to_str()
+                && let Some(part_name) = name.strip_suffix("_manifest.json")
+            {
+                manifests.push((part_name.to_string(), entry.path()));
+            }
+        }
+        if let [(part_name, manifest_path)] = manifests.as_slice() {
+            let part_dir = dir.join(part_name);
+            return Ok(json!({
+                "target": dir.display().to_string(),
+                "mode": "partition_unpacked",
+                "lossless_passthrough": false,
+                "partitions": [{
+                    "name": part_name,
+                    "state": if hash { "modified" } else { "unchecked" },
+                    "format": "erofs",
+                    "details": {
+                        "unpacked_dir": part_dir.is_dir(),
+                        "has_manifest": manifest_path.is_file(),
+                        "reason": if hash {
+                            "no matching proof baseline"
+                        } else {
+                            "proof hashing disabled; use --hash to compare a recorded baseline"
+                        },
+                    }
+                }],
+            }));
+        }
+    }
+
     if let Some(parent_dir) = dir.parent()
         && let Some(part_name) = dir.file_name().and_then(|s| s.to_str())
     {
@@ -1914,7 +2051,7 @@ pub fn status_json(dir: &Path) -> Result<serde_json::Value> {
         if dir.is_dir() && manifest_path.is_file() {
             let parent_baseline = parent_config_dir.join("baseline.json");
             let mut clean = false;
-            if parent_baseline.is_file() {
+            if hash && parent_baseline.is_file() {
                 let b: BaselineMetadata = serde_json::from_slice(&fs::read(&parent_baseline)?)
                     .with_context(|| format!("failed to parse {}", parent_baseline.display()))?;
                 if let Some(pb) = b.partitions.iter().find(|p| p.name == part_name) {
@@ -1927,7 +2064,7 @@ pub fn status_json(dir: &Path) -> Result<serde_json::Value> {
                 "lossless_passthrough": clean,
                 "partitions": [{
                     "name": part_name,
-                    "state": if clean { "clean" } else { "modified" },
+                    "state": if !hash { "unchecked" } else if clean { "clean" } else { "modified" },
                     "format": "erofs",
                     "details": {
                         "unpacked_dir": true,

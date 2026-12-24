@@ -51,6 +51,7 @@ fn single_erofs_unpack_repack_lossless_and_detects_edits() {
     let st = Command::new(opreker_bin())
         .args([
             "unpack",
+            "--hash",
             orig_img.to_str().unwrap(),
             "-o",
             unpacked.to_str().unwrap(),
@@ -58,12 +59,14 @@ fn single_erofs_unpack_repack_lossless_and_detects_edits() {
         .status()
         .unwrap();
     assert!(st.success(), "unpack failed");
+    assert!(unpacked.join("config/baseline.json").is_file());
 
     // Unmodified repack -> exact same SHA-256
     let repacked = work.join("repacked.img");
     let st = Command::new(opreker_bin())
         .args([
             "repack",
+            "--hash",
             unpacked.to_str().unwrap(),
             "-o",
             repacked.to_str().unwrap(),
@@ -79,6 +82,7 @@ fn single_erofs_unpack_repack_lossless_and_detects_edits() {
     let st = Command::new(opreker_bin())
         .args([
             "repack",
+            "--hash",
             unpacked.to_str().unwrap(),
             "-o",
             repacked_mod.to_str().unwrap(),
@@ -100,6 +104,10 @@ fn single_erofs_unpack_repack_lossless_and_detects_edits() {
         .status()
         .unwrap();
     assert!(st.success(), "re-unpack failed");
+    assert!(
+        !unpacked2.join("config/baseline.json").exists(),
+        "proof hashing should be off by default"
+    );
     assert_eq!(
         fs::read(unpacked2.join("repacked_mod/etc/hello.txt")).unwrap(),
         b"HELLO-WORLD-5678"
@@ -152,6 +160,7 @@ fn super_sparse_unpack_repack_lossless_and_partial_edit() {
     let st = Command::new(opreker_bin())
         .args([
             "unpack",
+            "--hash",
             super_img.to_str().unwrap(),
             "-o",
             unpacked.to_str().unwrap(),
@@ -159,6 +168,7 @@ fn super_sparse_unpack_repack_lossless_and_partial_edit() {
         .status()
         .unwrap();
     assert!(st.success(), "super unpack failed");
+    assert!(unpacked.join("config/baseline.json").is_file());
     assert!(
         unpacked.join("system_a.img").is_file(),
         "system_a.img should be extracted"
@@ -181,6 +191,7 @@ fn super_sparse_unpack_repack_lossless_and_partial_edit() {
     let st = Command::new(opreker_bin())
         .args([
             "repack",
+            "--hash",
             unpacked.to_str().unwrap(),
             "-o",
             repacked.to_str().unwrap(),
@@ -195,6 +206,7 @@ fn super_sparse_unpack_repack_lossless_and_partial_edit() {
     let st = Command::new(opreker_bin())
         .args([
             "repack",
+            "--hash",
             unpacked.to_str().unwrap(),
             "--no-sparse",
             "-o",
@@ -239,6 +251,7 @@ fn super_sparse_unpack_repack_lossless_and_partial_edit() {
     let st = Command::new(opreker_bin())
         .args([
             "repack",
+            "--hash",
             unpacked.to_str().unwrap(),
             "-o",
             repacked_mod.to_str().unwrap(),
@@ -329,6 +342,7 @@ fn super_raw_unpack_repack_lossless_and_sparse_flag_and_config_edits() {
     let st = Command::new(opreker_bin())
         .args([
             "unpack",
+            "--hash",
             raw_super.to_str().unwrap(),
             "-o",
             unpacked.to_str().unwrap(),
@@ -350,6 +364,7 @@ fn super_raw_unpack_repack_lossless_and_sparse_flag_and_config_edits() {
     let st = Command::new(opreker_bin())
         .args([
             "repack",
+            "--hash",
             unpacked.to_str().unwrap(),
             "-o",
             repacked.to_str().unwrap(),
@@ -364,6 +379,7 @@ fn super_raw_unpack_repack_lossless_and_sparse_flag_and_config_edits() {
     let st = Command::new(opreker_bin())
         .args([
             "repack",
+            "--hash",
             unpacked.to_str().unwrap(),
             "--sparse",
             "-o",
@@ -380,6 +396,7 @@ fn super_raw_unpack_repack_lossless_and_sparse_flag_and_config_edits() {
     let st = Command::new(opreker_bin())
         .args([
             "unpack",
+            "--hash",
             unpacked.join("system_a.img").to_str().unwrap(),
             "-o",
             sys_unpacked.to_str().unwrap(),
@@ -412,6 +429,7 @@ fn super_raw_unpack_repack_lossless_and_sparse_flag_and_config_edits() {
     let st = Command::new(opreker_bin())
         .args([
             "repack",
+            "--hash",
             sys_unpacked.to_str().unwrap(),
             "-o",
             repacked_cfg.to_str().unwrap(),

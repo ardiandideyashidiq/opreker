@@ -52,6 +52,7 @@ fn blake3_hex(bytes: &[u8]) -> String {
 
 #[derive(Default)]
 struct RomfsWalkState {
+    hash: bool,
     visited: BTreeSet<usize>,
     count: usize,
     file_hashes: HashMap<String, String>,
@@ -117,9 +118,11 @@ fn walk_count_and_extract(
                         if exec {
                             let _ = crate::util::posix::set_mode(&dst, 0o755);
                         }
-                        state
-                            .file_hashes
-                            .insert(format!("romfs/{rel}"), blake3_hex(payload));
+                        if state.hash {
+                            state
+                                .file_hashes
+                                .insert(format!("romfs/{rel}"), blake3_hex(payload));
+                        }
                     }
                 }
                 3 => {
@@ -136,9 +139,11 @@ fn walk_count_and_extract(
                         let target = String::from_utf8_lossy(&data[payload_start..payload_end]);
                         let _ = fs::remove_file(&dst);
                         crate::util::posix::symlink_file_or_dir(Path::new(target.as_ref()), &dst)?;
-                        state
-                            .file_hashes
-                            .insert(format!("romfs/{rel}"), blake3_hex(target.as_bytes()));
+                        if state.hash {
+                            state
+                                .file_hashes
+                                .insert(format!("romfs/{rel}"), blake3_hex(target.as_bytes()));
+                        }
                     }
                 }
                 0 => {
@@ -168,9 +173,11 @@ fn walk_count_and_extract(
                                     }
                                     let payload = &data[pstart..pstart + tsize];
                                     fs::write(&dst, payload)?;
-                                    state
-                                        .file_hashes
-                                        .insert(format!("romfs/{rel}"), blake3_hex(payload));
+                                    if state.hash {
+                                        state
+                                            .file_hashes
+                                            .insert(format!("romfs/{rel}"), blake3_hex(payload));
+                                    }
                                 }
                             }
                             break;
@@ -223,6 +230,15 @@ pub fn inspect_romfs(src: &ImageSource) -> Result<serde_json::Value> {
 }
 
 pub fn unpack_romfs(image_path: &Path, src: &ImageSource, out_dir: &Path) -> Result<()> {
+    unpack_romfs_with_hash(image_path, src, out_dir, false)
+}
+
+pub fn unpack_romfs_with_hash(
+    image_path: &Path,
+    src: &ImageSource,
+    out_dir: &Path,
+    hash: bool,
+) -> Result<()> {
     let mut data = vec![0u8; src.len() as usize];
     src.read_at(0, &mut data)?;
     let (volume_name, declared_size, first) = parse_romfs_root(&data)?;
@@ -233,7 +249,10 @@ pub fn unpack_romfs(image_path: &Path, src: &ImageSource, out_dir: &Path) -> Res
     fs::create_dir_all(&config_dir)?;
     fs::create_dir_all(&romfs_dir)?;
 
-    let mut state = RomfsWalkState::default();
+    let mut state = RomfsWalkState {
+        hash,
+        ..Default::default()
+    };
     walk_count_and_extract(slice, first, "", Some(&romfs_dir), &mut state, 0)?;
     let entries = state.count;
     let file_hashes = state.file_hashes;
@@ -246,6 +265,9 @@ pub fn unpack_romfs(image_path: &Path, src: &ImageSource, out_dir: &Path) -> Res
     let meta_bytes = serde_json::to_vec_pretty(&meta)?;
     fs::write(config_dir.join("romfs.json"), &meta_bytes)?;
 
+    if !hash {
+        return Ok(());
+    }
     let original_sha256 = sha256_file(image_path)?;
     copy_file_fast_verified(
         image_path,
@@ -393,6 +415,10 @@ fn emit_romfs_nodes(out: &mut Vec<u8>, nodes: &[RomfsNode]) -> usize {
 }
 
 pub fn repack_romfs(unpacked_dir: &Path, out_path: &Path) -> Result<()> {
+    repack_romfs_with_hash(unpacked_dir, out_path, false)
+}
+
+pub fn repack_romfs_with_hash(unpacked_dir: &Path, out_path: &Path, hash: bool) -> Result<()> {
     let config_dir = unpacked_dir.join("config");
     let meta_path = config_dir.join("romfs.json");
     let meta_bytes =
@@ -400,7 +426,7 @@ pub fn repack_romfs(unpacked_dir: &Path, out_path: &Path) -> Result<()> {
     let meta: RomfsMetadata = serde_json::from_slice(&meta_bytes)?;
 
     let baseline_path = config_dir.join("romfs_baseline.json");
-    if baseline_path.is_file() {
+    if hash && baseline_path.is_file() {
         let baseline: RomfsBaseline = serde_json::from_slice(&fs::read(&baseline_path)?)?;
         let baseline_img = config_dir.join(".baseline.img");
         let mut unchanged = baseline_img.is_file()
